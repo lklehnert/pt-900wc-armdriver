@@ -6,7 +6,7 @@ Für die Abnahme sind ein Windows-11-PC mit Snapdragon X, der PT‑P900W im selb
 
 1. Installieren Sie das ARM64-MSI. Starten Sie **Bandwerk** über das Startmenü. Im Task-Manager unter **Details → Spalten auswählen → Architektur** muss der Prozess als **ARM64** erscheinen.
 2. Prüfen Sie Fenstergröße, helles und dunkles Design, DPI-Skalierung und Tastatureingabe mit Umlauten. Fügen Sie Text und ein PNG ein, bewegen und skalieren Sie beides, speichern und öffnen Sie die Datei erneut. Verifizieren Sie, dass Vorschau und PNG-Export denselben Inhalt zeigen.
-3. Wählen Sie **Drucker → Im Netzwerk suchen**. Wenn Bonjour nicht verfügbar ist, speichern Sie die IP des Druckers als Profil. **Status abfragen** soll bei eingelegtem Band **24 mm · laminiert** anzeigen. Prüfen Sie, ob Wi‑Fi, RAW-Port 9100 und zum Profil passendes SNMP auf dem Gerät aktiv sind.
+3. Starten Sie Bandwerk bei eingeschaltetem PT‑P900W mit einem frischen Benutzerprofil. Ein einzelnes Gerät muss automatisch gefunden und ausgewählt werden. Bei mehreren Geräten muss die Auswahl über die Geräteliste möglich sein. Wiederholen Sie die Suche mit abgeschaltetem Bonjour und aktiviertem SNMP. Prüfen Sie im Druckerdialog, ob **Status abfragen** die eingelegte Bandbreite anzeigt. Testen Sie bei gespeicherter MAC-basierter Identität auch den Neustart nach einer DHCP-Adressänderung.
 
 ## Physischer Testdruck
 

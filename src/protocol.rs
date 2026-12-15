@@ -7,6 +7,7 @@ use crate::document::{FEED_DOTS, Tape};
 pub const PORT: u16 = 9100;
 pub const QUERY: [u8; 3] = [0x1b, b'i', b'S'];
 pub const STATUS_LEN: usize = 32;
+const PT_P900W_MODEL: u8 = 0x6f;
 pub const LINE_BYTES: usize = 70;
 pub const MAX_COPIES: u8 = 99;
 
@@ -84,8 +85,8 @@ impl Status {
         if b[..4] != [0x80, 0x20, b'B', b'0'] {
             return Err(ProtocolError::InvalidStatus);
         }
-        // Raster reference lists 69h. Brother’s ESC/P and Template references list 6Fh.
-        if !matches!(b[4], 0x69 | b'o') {
+        // Brother's matching model section in bsp15bl.ini has ModelCode = 0x6F.
+        if b[4] != PT_P900W_MODEL {
             return Err(ProtocolError::WrongModel(b[4]));
         }
         let kind = match b[18] {

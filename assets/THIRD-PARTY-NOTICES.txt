@@ -1,4 +1,4 @@
-Bandwerk 1.0.0 — Third-party notices
+Bandwerk 1.0.1 — Third-party notices
 Windows ARM64 build dependency graph, including build tools used by Cargo.
 File texts are deduplicated and referenced by identifier.
 

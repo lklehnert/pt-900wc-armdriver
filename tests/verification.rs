@@ -24,7 +24,7 @@ fn paper(tape: Tape) -> GrayImage {
 
 fn status_frame(width: u8, kind: u8, phase: u8) -> [u8; 32] {
     let mut frame = [0; 32];
-    frame[..5].copy_from_slice(&[0x80, 0x20, b'B', b'0', 0x69]);
+    frame[..5].copy_from_slice(&[0x80, 0x20, b'B', b'0', 0x6f]);
     frame[5] = b'0';
     frame[10] = width;
     frame[11] = 1;
@@ -115,6 +115,11 @@ fn status_model_media_and_errors_are_validated() {
             .preflight(Tape::Mm24, Cut::Full)
             .is_err()
     );
+    frame[4] = 0x69;
+    assert!(matches!(
+        Status::parse(&frame),
+        Err(ProtocolError::WrongModel(0x69))
+    ));
     frame[4] = 0x70;
     assert!(matches!(
         Status::parse(&frame),
@@ -453,4 +458,47 @@ fn bundled_font_respects_bold_weight() {
         bold.pixels().filter(|pixel| pixel[0] == 0).count()
             > regular.pixels().filter(|pixel| pixel[0] == 0).count()
     );
+}
+
+fn discovered(address: &str, identity: &str) -> bandwerk::network::FoundPrinter {
+    bandwerk::network::FoundPrinter {
+        address: address.parse().unwrap(),
+        name: "Brother PT-P900W".into(),
+        identity: Some(identity.into()),
+        status: None,
+    }
+}
+
+#[test]
+fn discovery_selects_only_a_unique_printer_and_tracks_its_dhcp_address() {
+    let first = discovered("192.168.1.23", "mac:008077112233");
+    let second = discovered("192.168.1.29", "mac:008077445566");
+    let mut settings = bandwerk::storage::Settings::default();
+
+    assert!(!settings.reconcile_discovery(&[first.clone(), second.clone()]));
+    assert_eq!(settings.selected, None);
+    assert!(settings.reconcile_discovery(std::slice::from_ref(&first)));
+    assert_eq!(settings.selected, Some(first.address));
+
+    let moved = discovered("192.168.1.54", "mac:008077112233");
+    assert!(settings.reconcile_discovery(&[second, moved.clone()]));
+    assert_eq!(settings.selected, Some(moved.address));
+    assert_eq!(settings.profiles.len(), 1);
+    assert_eq!(settings.profiles[0].address, moved.address);
+}
+
+#[test]
+fn discovery_does_not_replace_a_selected_printer_with_a_different_identity() {
+    let first = discovered("192.168.1.23", "mac:008077112233");
+    let different_address = discovered("192.168.1.29", "mac:008077445566");
+    let reused_address = discovered("192.168.1.23", "mac:008077445566");
+    let mut settings = bandwerk::storage::Settings::default();
+    settings.select_discovered(&first);
+
+    assert!(!settings.reconcile_discovery(&[different_address]));
+    assert_eq!(settings.selected, Some(first.address));
+    assert!(settings.reconcile_discovery(std::slice::from_ref(&reused_address)));
+    assert_eq!(settings.selected, None);
+    assert!(!settings.reconcile_discovery(&[reused_address]));
+    assert_eq!(settings.selected, None);
 }

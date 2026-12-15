@@ -4,8 +4,8 @@ Bandwerk ist ein deutschsprachiger Etiketteneditor für Windows 11 ARM64 und den
 
 ## Installation und erste Schritte
 
-1. Installieren Sie `Bandwerk-1.0.0-ARM64.msi` und öffnen Sie **Bandwerk** im Startmenü. Die MSI-Installation gilt für den Rechner. Für einen portablen Start steht `Bandwerk-ARM64.exe` bereit. Die vorliegenden Dateien sind unsigniert.
-2. Verbinden Sie PC und PT‑P900W mit demselben lokalen Netzwerk. Öffnen Sie **Drucker** und wählen Sie ein erkanntes Gerät aus. Alternativ tragen Sie die IP-Adresse ein und speichern das Profil. Mit **Status abfragen** prüfen Sie Gerät, Band und Fehler.
+1. Installieren Sie `Bandwerk-1.0.1-ARM64.msi` und öffnen Sie **Bandwerk** im Startmenü. Die MSI-Installation gilt für den Rechner. Für einen portablen Start steht `Bandwerk-1.0.1-ARM64.exe` bereit. Die vorliegenden Dateien sind unsigniert.
+2. Verbinden Sie PC und PT‑P900W mit demselben lokalen Netzwerk. Bandwerk sucht beim Start automatisch. Ein einzelner Drucker wird direkt ausgewählt. Bei mehreren Geräten wählen Sie unter **Drucker** den Namen aus der Liste. Mit **Status abfragen** prüfen Sie Gerät, Band und Fehler.
 3. Öffnen Sie **Vorlagen → Testetikett · 24 mm** und legen Sie ein laminiertes 24-mm-TZe-Band ein. Wählen Sie unter **Drucken** eine Kopie und **Vollschnitt je Kopie**. Die **Warteschlange** zeigt den Status des Auftrags. [Vollständiger Abnahmetest](docs/geraetetest.md)
 
 ## Editor
@@ -34,8 +34,12 @@ Der Windows-Release-Build erzeugt `target/aarch64-pc-windows-msvc/release/bandwe
 .\packaging\build-arm64.ps1
 ```
 
-Für Tests des plattformunabhängigen Dokument- und Druckkerns genügt `cargo test --locked` unter Linux. [Technische Dokumentation](docs/technik.md)
+Für Tests des plattformunabhängigen Dokument- und Druckkerns genügt `cargo test --locked` unter Linux. [Technische Dokumentation](docs/technik.md) · [Statischer Abgleich mit dem Brother-Treiber](docs/brother-treiberanalyse.md)
 
 ## Abnahmestand
 
 Die mitgelieferte EXE wurde als optimiertes ARM64-Windows-Programm gebaut und das MSI-Paket enthält diese EXE. Die automatisierten Tests prüfen das Druckraster, die Protokollbytes und die Socket-Kommunikation. Die Ausführung auf einem Snapdragon-X-PC, die Installation unter Windows und der physische Testdruck stehen noch aus. Den Ablauf beschreibt der [Gerätetest](docs/geraetetest.md).
+
+## Lizenz
+
+Bandwerk steht unter der [GNU General Public License, Version 3](LICENSE) (GPL-3.0-only). Die Hinweise zu Schriften und anderen eingebundenen Komponenten liegen in [assets](assets/).

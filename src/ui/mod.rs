@@ -204,7 +204,7 @@ struct Editor {
     commands: mpsc::Sender<Command>,
     found: Vec<FoundPrinter>,
     discovering: bool,
-    statuses: std::collections::BTreeMap<IpAddr, Result<Status, String>>,
+    statuses: std::collections::BTreeMap<IpAddr, Result<Option<Status>, String>>,
     pending_status: Option<IpAddr>,
     jobs: Vec<Job>,
     next_job: u64,
@@ -261,11 +261,7 @@ impl Editor {
             }
         }
         editor.refresh(window, cx);
-        if let Some(ip) = editor.settings.selected {
-            editor.check(ip);
-        } else {
-            editor.discover();
-        }
+        editor.discover();
         cx.spawn(async move |editor, cx| {
             while let Some(event) = events.recv().await {
                 if editor
@@ -670,11 +666,22 @@ impl Editor {
                 address,
                 name,
                 community,
+                discovery_id: None,
             });
         }
         self.settings.selected = Some(address);
         self.save_settings();
         self.check(address);
+    }
+
+    fn select_discovered(&mut self, printer: &FoundPrinter) {
+        self.settings.select_discovered(printer);
+        self.save_settings();
+        if printer.status.is_none()
+            && self.device(printer.address).community != network::DEFAULT_COMMUNITY
+        {
+            self.check(printer.address);
+        }
     }
 
     fn receive(&mut self, event: Event) {
@@ -693,13 +700,39 @@ impl Editor {
                         for printer in &found {
                             self.statuses.insert(printer.address, Ok(printer.status));
                         }
-                        self.report(if found.is_empty() {
-                            "Kein PT-P900W über Bonjour gefunden. Eine IP-Adresse kann manuell hinzugefügt werden.".into()
-                        } else { format!("{} Drucker gefunden.", found.len()) });
+                        let previous = self.settings.selected;
+                        let changed = self.settings.reconcile_discovery(&found);
+                        self.report(if previous.is_none() && self.settings.selected.is_some() {
+                            "Drucker automatisch gefunden und ausgewählt.".into()
+                        } else if previous.is_some() && self.settings.selected.is_none() {
+                            "Gerät an gespeicherter Adresse hat gewechselt. Wählen Sie den Drucker erneut.".into()
+                        } else if found.is_empty() {
+                            "Kein PT-P900W im lokalen Netzwerk gefunden.".into()
+                        } else {
+                            format!("{} Drucker im Netzwerk gefunden.", found.len())
+                        });
+                        if changed {
+                            self.save_settings();
+                        }
+                        if let Some(address) = self.settings.selected
+                            && found
+                                .iter()
+                                .find(|printer| printer.address == address)
+                                .is_none_or(|printer| {
+                                    printer.status.is_none()
+                                        && self.device(address).community
+                                            != network::DEFAULT_COMMUNITY
+                                })
+                        {
+                            self.check(address);
+                        }
                         self.found = found;
                     }
                     Err(error) => {
-                        self.report_error(format!("Netzwerksuche fehlgeschlagen. {error}"))
+                        self.report_error(format!("Netzwerksuche fehlgeschlagen. {error}"));
+                        if let Some(address) = self.settings.selected {
+                            self.check(address);
+                        }
                     }
                 }
             }

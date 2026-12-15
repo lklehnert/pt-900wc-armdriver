@@ -978,19 +978,26 @@ impl Editor {
 
     fn printer_state(&self, theme: Palette) -> (String, u32) {
         let Some(address) = self.settings.selected else {
+            if self.discovering {
+                return ("Netzwerksuche läuft …".into(), theme.accent_text);
+            }
             return ("Kein Drucker ausgewählt".into(), theme.mute);
         };
         if self.pending_status == Some(address) {
             return ("Druckerstatus wird abgefragt …".into(), theme.accent_text);
         }
         match self.statuses.get(&address) {
-            Some(Ok(status)) if status.check_errors().is_err() => {
+            Some(Ok(Some(status))) if status.check_errors().is_err() => {
                 ("Drucker meldet Gerätefehler".into(), theme.danger)
             }
-            Some(Ok(status)) if !status.ready() => {
+            Some(Ok(Some(status))) if !status.ready() => {
                 ("Drucker beschäftigt".into(), theme.accent_text)
             }
-            Some(Ok(status)) => (format!("Verbunden · {}", status.band()), 0x33956a),
+            Some(Ok(Some(status))) => (format!("Verbunden · {}", status.band()), 0x33956a),
+            Some(Ok(None)) => (
+                "Verbunden · Bandstatus nicht verfügbar".into(),
+                theme.accent_text,
+            ),
             Some(Err(_)) => ("Drucker nicht erreichbar".into(), theme.danger),
             None => ("Drucker ausgewählt · Status unbekannt".into(), theme.mute),
         }
@@ -1337,18 +1344,31 @@ impl Editor {
                     result = result
                         .child(theme.caption("IM NETZWERK GEFUNDEN"))
                         .children(self.found.iter().map(|printer| {
+                            let printer = printer.clone();
                             let ip = printer.address;
+                            let active = Some(ip) == self.settings.selected;
+                            let detail = printer.status.map_or_else(
+                                || "Bandstatus nicht verfügbar".into(),
+                                |status| status.band(),
+                            );
                             row()
                                 .justify_between()
-                                .child(theme.small(format!("{ip} · {}", printer.status.band())))
+                                .child(
+                                    stack()
+                                        .min_w_0()
+                                        .gap_0()
+                                        .child(div().truncate().child(printer.name.clone()))
+                                        .child(theme.small(format!("{ip} · {detail}"))),
+                                )
                                 .child(action(
-                                    "Übernehmen",
+                                    if active { "Ausgewählt" } else { "Auswählen" },
                                     format!("found:{ip}"),
                                     theme,
-                                    false,
+                                    active,
                                     cx,
-                                    move |e, _, _| {
-                                        e.select_printer(ip, format!("PT-P900W ({ip})"));
+                                    move |e, window, cx| {
+                                        e.select_discovered(&printer);
+                                        e.close_modal(window, cx);
                                     },
                                 ))
                         }));
@@ -1372,7 +1392,8 @@ impl Editor {
                     );
                     if let Some(response) = self.statuses.get(&ip) {
                         let message = match response {
-                            Ok(status) => status.check_errors().err().map(|e| e.to_string()),
+                            Ok(Some(status)) => status.check_errors().err().map(|e| e.to_string()),
+                            Ok(None) => None,
                             Err(e) => Some(e.clone()),
                         };
                         if let Some(message) = message {

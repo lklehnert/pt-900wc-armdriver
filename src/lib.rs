@@ -1,3 +1,4 @@
+mod discovery;
 pub mod document;
 pub mod network;
 pub mod protocol;

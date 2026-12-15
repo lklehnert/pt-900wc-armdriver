@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-  <Product Id="*" Name="Bandwerk" Language="1031" Version="1.0.0" Manufacturer="Bandwerk"
+  <Product Id="*" Name="Bandwerk" Language="1031" Version="1.0.1" Manufacturer="Bandwerk"
            UpgradeCode="4BA1CCC4-6504-4C6C-81D1-CAF3119C2740">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" />
     <MajorUpgrade DowngradeErrorMessage="Eine neuere Version von Bandwerk ist bereits installiert." />
@@ -19,6 +19,7 @@
             <File Id="FontLicense" Source="$(var.AssetDir)/OFL-NotoSans.txt" KeyPath="yes" />
             <File Id="InputLicense" Source="$(var.AssetDir)/LICENSE-GPUI-INPUT" />
             <File Id="DependencyNotices" Source="$(var.AssetDir)/THIRD-PARTY-NOTICES.txt" />
+            <File Id="AppLicense" Source="$(var.AssetDir)/../LICENSE" Name="LICENSE" />
           </Component>
         </Directory>
       </Directory>

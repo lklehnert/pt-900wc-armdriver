@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     io,
     net::{IpAddr, SocketAddr},
     sync::{
@@ -14,13 +13,15 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::mpsc,
-    time::{Instant, timeout, timeout_at},
+    time::{Instant, timeout},
 };
 
 use crate::protocol::{
     Cut, MAX_COPIES, PORT, ProtocolError, QUERY, RasterPage, STATUS_LEN, Status, StatusKind,
 };
 use crate::snmp_status;
+
+pub use crate::discovery::{FoundPrinter, discover};
 
 #[derive(Clone, Copy)]
 pub struct Timeouts {
@@ -36,7 +37,7 @@ impl Default for Timeouts {
             connect: Duration::from_secs(3),
             status: Duration::from_secs(4),
             write: Duration::from_secs(30),
-            print: Duration::from_secs(90),
+            print: Duration::from_secs(150),
         }
     }
 }
@@ -67,7 +68,10 @@ pub enum NetworkError {
     Uncertain(Box<NetworkError>),
 }
 
-async fn connect(address: SocketAddr, limits: Timeouts) -> Result<TcpStream, NetworkError> {
+pub(crate) async fn connect(
+    address: SocketAddr,
+    limits: Timeouts,
+) -> Result<TcpStream, NetworkError> {
     let stream = timeout(limits.connect, TcpStream::connect(address))
         .await
         .map_err(|_| NetworkError::Timeout("Verbindung zum Drucker"))?
@@ -252,6 +256,27 @@ pub async fn device_status(device: &Device, limits: Timeouts) -> Result<Status, 
     Ok(status)
 }
 
+/// Reports an open print port separately when the device supplies no band status.
+pub(crate) async fn device_connection(
+    device: &Device,
+    limits: Timeouts,
+) -> Result<Option<Status>, NetworkError> {
+    match device_status(device, limits).await {
+        Ok(status) => Ok(Some(status)),
+        Err(
+            NetworkError::StatusUnavailable
+            | NetworkError::Io {
+                step: "Statusantwort lesen",
+                ..
+            },
+        ) => {
+            connect(device.raw, limits).await?;
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub async fn print_device(
     device: &Device,
     page: &RasterPage,
@@ -427,73 +452,6 @@ async fn write_pages(
         })
 }
 
-#[derive(Clone, Debug)]
-pub struct FoundPrinter {
-    pub address: IpAddr,
-    pub status: Status,
-}
-
-pub async fn discover(limits: Timeouts) -> anyhow::Result<Vec<FoundPrinter>> {
-    use mdns_sd::{ServiceDaemon, ServiceEvent};
-    let daemon = ServiceDaemon::new()?;
-    let services = [
-        "_pdl-datastream._tcp.local.",
-        "_printer._tcp.local.",
-        "_ipp._tcp.local.",
-    ];
-    let (send, mut receive) = mpsc::channel(128);
-    let mut listeners = Vec::new();
-    for service in services {
-        let receiver = daemon.browse(service)?;
-        let send = send.clone();
-        listeners.push(tokio::spawn(async move {
-            while let Ok(event) = receiver.recv_async().await {
-                if let ServiceEvent::ServiceResolved(service) = event {
-                    let identified = service
-                        .get_fullname()
-                        .to_ascii_lowercase()
-                        .contains("p900w")
-                        || ["ty", "usb_MDL", "product"]
-                            .iter()
-                            .filter_map(|key| service.get_property_val_str(key))
-                            .any(|value| value.to_ascii_lowercase().contains("p900w"));
-                    if identified {
-                        for ip in service.get_addresses_v4() {
-                            if send.send(IpAddr::V4(ip)).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-        }));
-    }
-    drop(send);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut candidates = BTreeMap::new();
-    while let Ok(Some(ip)) = timeout_at(deadline, receive.recv()).await {
-        if candidates.len() >= 32 {
-            break;
-        }
-        candidates.entry(ip).or_insert_with(|| {
-            tokio::spawn(async move {
-                device_status(&Device::new(ip, DEFAULT_COMMUNITY.into()), limits).await
-            })
-        });
-    }
-    for listener in listeners {
-        listener.abort();
-    }
-    let _ = daemon.shutdown();
-    let mut printers = Vec::new();
-    for (address, probe) in candidates {
-        if let Ok(Ok(status)) = probe.await {
-            printers.push(FoundPrinter { address, status });
-        }
-    }
-    Ok(printers)
-}
-
 #[derive(Clone)]
 pub struct JobTicket(Arc<AtomicU8>);
 
@@ -536,7 +494,7 @@ pub enum Command {
 pub enum Event {
     Status {
         address: IpAddr,
-        result: Result<Status, NetworkError>,
+        result: Result<Option<Status>, NetworkError>,
     },
     Discovery(anyhow::Result<Vec<FoundPrinter>>),
     Started(u64),
@@ -556,7 +514,7 @@ pub fn worker(
             match command {
                 Command::Check(device) => {
                     let address = device.raw.ip();
-                    let result = device_status(&device, limits).await;
+                    let result = device_connection(&device, limits).await;
                     let _ = events.send(Event::Status { address, result });
                 }
                 Command::Discover => {

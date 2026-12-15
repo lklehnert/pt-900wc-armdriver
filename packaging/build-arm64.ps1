@@ -15,8 +15,8 @@ try {
 
     $Release = Join-Path $Root 'target/aarch64-pc-windows-msvc/release/bandwerk.exe'
     $Destination = (New-Item -ItemType Directory -Force $Output).FullName
-    $Exe = Join-Path $Destination 'Bandwerk-ARM64.exe'
-    $Msi = Join-Path $Destination 'Bandwerk-1.0.0-ARM64.msi'
+    $Exe = Join-Path $Destination 'Bandwerk-1.0.1-ARM64.exe'
+    $Msi = Join-Path $Destination 'Bandwerk-1.0.1-ARM64.msi'
     Copy-Item $Release $Exe -Force
 
     $Bytes = [IO.File]::ReadAllBytes($Exe)
