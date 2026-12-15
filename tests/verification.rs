@@ -1,0 +1,456 @@
+use std::time::Duration;
+
+use bandwerk::{
+    document::{Content, Document, Orientation, Rect, Tape, Template},
+    network::{self, NetworkError, Timeouts},
+    protocol::{Cut, LINE_BYTES, ProtocolError, QUERY, RasterPage, Status, StatusKind},
+    raster::Rasterizer,
+    storage,
+};
+use image::{GrayImage, Luma};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+
+fn paper(tape: Tape) -> GrayImage {
+    let mut image = GrayImage::from_pixel(383, tape.width_dots(), Luma([255]));
+    let inset = (tape.width_dots() - tape.pins().1) / 2;
+    image.put_pixel(14, inset, Luma([0]));
+    image.put_pixel(14, inset + tape.pins().1 - 1, Luma([0]));
+    image.put_pixel(368, inset + 1, Luma([0]));
+    image
+}
+
+fn status_frame(width: u8, kind: u8, phase: u8) -> [u8; 32] {
+    let mut frame = [0; 32];
+    frame[..5].copy_from_slice(&[0x80, 0x20, b'B', b'0', 0x69]);
+    frame[5] = b'0';
+    frame[10] = width;
+    frame[11] = 1;
+    frame[18] = kind;
+    frame[19] = phase;
+    frame
+}
+
+#[test]
+fn head_pins_and_endianness_match_tze_table() {
+    for tape in Tape::ALL {
+        let (left, print, right) = tape.pins();
+        assert_eq!(left + print + right, 560);
+        let page = RasterPage::from_physical(tape, &paper(tape)).unwrap();
+        let data = page.encode(true, true, Cut::Full, 1);
+        assert!(data[..200].iter().all(|byte| *byte == 0));
+        assert_eq!(
+            &data[200..219],
+            &[
+                0x1b,
+                b'@',
+                0x1b,
+                b'i',
+                b'a',
+                1,
+                0x1b,
+                b'i',
+                b'z',
+                0x84,
+                0,
+                tape.code(),
+                0,
+                0x63,
+                1,
+                0,
+                0,
+                2,
+                0,
+            ]
+        );
+        assert_eq!(
+            &data[219..241],
+            &[
+                0x1b, b'i', b'M', 0x40, 0x1b, b'i', b'A', 1, 0x1b, b'i', b'K', 8, 0x1b, b'i', b'd',
+                14, 0, b'M', 0, b'G', 70, 0,
+            ]
+        );
+        let mut expected = [0_u8; LINE_BYTES];
+        for pin in [left, left + print - 1] {
+            expected[(pin / 8) as usize] |= 0x80 >> (pin % 8);
+        }
+        assert_eq!(&data[241..241 + LINE_BYTES], &expected);
+        assert_eq!(data.len(), 238 + 355 * 73 + 1);
+        assert_eq!(data.last(), Some(&0x1a));
+    }
+}
+
+#[test]
+fn status_model_media_and_errors_are_validated() {
+    let mut frame = status_frame(24, 0, 0);
+    let status = Status::parse(&frame).unwrap();
+    assert_eq!(status.kind, StatusKind::Reply);
+    assert_eq!(status.band(), "24 mm · laminiert");
+    assert!(matches!(
+        status.preflight(Tape::Mm12, Cut::Full),
+        Err(ProtocolError::WrongWidth { .. })
+    ));
+    frame[9] = 0x10;
+    assert!(
+        Status::parse(&frame)
+            .unwrap()
+            .check_errors()
+            .unwrap_err()
+            .to_string()
+            .contains("deckel")
+    );
+    frame[9] = 0;
+    frame[11] = 4;
+    assert!(
+        Status::parse(&frame)
+            .unwrap()
+            .preflight(Tape::Mm24, Cut::None)
+            .is_ok()
+    );
+    assert!(
+        Status::parse(&frame)
+            .unwrap()
+            .preflight(Tape::Mm24, Cut::Full)
+            .is_err()
+    );
+    frame[4] = 0x70;
+    assert!(matches!(
+        Status::parse(&frame),
+        Err(ProtocolError::WrongModel(0x70))
+    ));
+}
+
+#[test]
+fn templates_rasterize_without_code_errors_and_png_has_density() {
+    let mut rasterizer = Rasterizer::default();
+    for template in Template::ALL {
+        let doc = template.document();
+        assert!(doc.clipped().is_empty(), "{}", template.name());
+        let label = rasterizer.render(&doc).unwrap();
+        assert!(
+            label.code_errors.is_empty(),
+            "{} {:?}",
+            template.name(),
+            label.code_errors
+        );
+        assert!(label.paper.pixels().any(|pixel| pixel[0] == 0));
+        assert!(
+            label
+                .paper
+                .pixels()
+                .all(|pixel| pixel[0] == 0 || pixel[0] == 255)
+        );
+        assert_eq!(label.paper.dimensions(), doc.physical_size_dots());
+        let png = label.png().unwrap();
+        assert!(png.windows(4).any(|bytes| bytes == b"pHYs"));
+        assert_eq!(
+            image::load_from_memory(&png).unwrap().to_luma8(),
+            label.paper
+        );
+    }
+}
+
+#[test]
+fn auto_length_and_portrait_use_feed_axis_with_correct_rotation() {
+    let mut doc = Document {
+        orientation: Orientation::Portrait,
+        manual_length: None,
+        ..Default::default()
+    };
+    doc.insert(
+        Rect {
+            x: 5.,
+            y: 30.,
+            w: 8.,
+            h: 12.,
+        },
+        Content::Symbol(document_symbol()),
+    );
+    assert_eq!(doc.length(), 44.);
+    let label = Rasterizer::default().render(&doc).unwrap();
+    let (length, width) = doc.physical_size_dots();
+    assert_eq!(label.paper.dimensions(), (width, length));
+    let physical = label.physical(doc.orientation);
+    assert_eq!(physical.dimensions(), (length, width));
+    for (x, y, pixel) in label.paper.enumerate_pixels() {
+        assert_eq!(pixel, physical.get_pixel(y, width - x - 1));
+    }
+    assert!(RasterPage::from_physical(doc.tape, &physical).is_ok());
+}
+
+fn document_symbol() -> bandwerk::document::Symbol {
+    bandwerk::document::Symbol::Arrow
+}
+
+#[test]
+fn code_outside_printable_area_reports_error() {
+    let mut doc = Document::default();
+    doc.insert(
+        Rect {
+            x: 0.,
+            y: 5.,
+            w: 12.,
+            h: 12.,
+        },
+        Content::Qr("TEST".into()),
+    );
+    let output = Rasterizer::default().render(&doc).unwrap();
+    assert_eq!(output.code_errors.len(), 1);
+    assert!(output.paper.pixels().all(|pixel| pixel[0] == 255));
+}
+
+#[test]
+fn save_open_atomically_round_trips_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("test.bandwerk");
+    let mut doc = Template::Test.document();
+    storage::save_document(&file, &doc).unwrap();
+    assert_eq!(storage::open_document(&file).unwrap(), doc);
+    doc.manual_length = Some(68.);
+    storage::save_document(&file, &doc).unwrap();
+    assert_eq!(storage::open_document(&file).unwrap(), doc);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+fn timeouts() -> Timeouts {
+    Timeouts {
+        connect: Duration::from_secs(2),
+        status: Duration::from_secs(2),
+        write: Duration::from_secs(2),
+        print: Duration::from_secs(2),
+    }
+}
+
+async fn read_query(stream: &mut TcpStream) {
+    let mut bytes = [0; 3];
+    stream.read_exact(&mut bytes).await.unwrap();
+    assert_eq!(bytes, QUERY);
+}
+
+#[tokio::test]
+async fn status_accepts_fragmented_tcp_frames() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_query(&mut stream).await;
+        for chunk in status_frame(24, 0, 0).chunks(3) {
+            stream.write_all(chunk).await.unwrap();
+        }
+    });
+    let status = network::status(addr, timeouts()).await.unwrap();
+    assert_eq!(status.width, 24);
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn band_mismatch_prevents_raster_transmission() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_query(&mut stream).await;
+        stream.write_all(&status_frame(12, 0, 0)).await.unwrap();
+        let mut received = Vec::new();
+        stream.read_to_end(&mut received).await.unwrap();
+        assert!(received.is_empty());
+    });
+    let page = RasterPage::from_physical(Tape::Mm24, &paper(Tape::Mm24)).unwrap();
+    assert!(matches!(
+        network::print(addr, &page, 1, Cut::Full, timeouts(), |_| panic!()).await,
+        Err(NetworkError::Protocol(ProtocolError::WrongWidth { .. }))
+    ));
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn chained_pages_wait_for_completion_then_use_final_feed() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let page = RasterPage::from_physical(Tape::Mm24, &paper(Tape::Mm24)).unwrap();
+    let first = page.encode(true, false, Cut::Half, 1);
+    let last = page.encode(false, true, Cut::Half, 1);
+    assert_eq!(first.last(), Some(&0x0c));
+    assert_eq!(&first[219..223], &[0x1b, b'i', b'M', 0x00]);
+    assert_eq!(&last[17..21], &[0x1b, b'i', b'M', 0x40]);
+    assert_eq!(last.last(), Some(&0x1a));
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        for (index, expected) in [first, last].into_iter().enumerate() {
+            read_query(&mut stream).await;
+            stream.write_all(&status_frame(24, 0, 0)).await.unwrap();
+            let mut payload = vec![0; expected.len()];
+            stream.read_exact(&mut payload).await.unwrap();
+            assert_eq!(payload, expected);
+            stream.write_all(&status_frame(24, 6, 1)).await.unwrap();
+            stream.write_all(&status_frame(24, 1, 1)).await.unwrap();
+            if index == 0 {
+                stream.write_all(&status_frame(24, 6, 0)).await.unwrap();
+            }
+        }
+    });
+    let mut progress = Vec::new();
+    network::print(addr, &page, 2, Cut::Half, timeouts(), |count| {
+        progress.push(count)
+    })
+    .await
+    .unwrap();
+    assert_eq!(progress, [1, 2]);
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn disconnect_after_data_is_uncertain_and_never_retried() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let page = RasterPage::from_physical(Tape::Mm24, &paper(Tape::Mm24)).unwrap();
+    let bytes = page.encode(true, true, Cut::Full, 1).len();
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_query(&mut stream).await;
+        stream.write_all(&status_frame(24, 0, 0)).await.unwrap();
+        stream.read_exact(&mut vec![0; bytes]).await.unwrap();
+        drop(stream);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+    });
+    let result = network::print(addr, &page, 2, Cut::Full, timeouts(), |_| panic!()).await;
+    assert!(matches!(result, Err(NetworkError::Uncertain(_))));
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_status_returns_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        read_query(&mut stream).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    });
+    let limits = Timeouts {
+        status: Duration::from_millis(50),
+        ..timeouts()
+    };
+    assert!(matches!(
+        network::status(addr, limits).await,
+        Err(NetworkError::Timeout(_))
+    ));
+    peer.abort();
+}
+
+#[tokio::test]
+async fn snmp_status_and_raw_print_use_separate_channels() {
+    use snmp2::{MessageType, Oid, Pdu, Value, Varbinds};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    };
+    use tokio::net::UdpSocket;
+
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let device = network::Device {
+        snmp: udp.local_addr().unwrap(),
+        raw: tcp.local_addr().unwrap(),
+        community: "test-community".into(),
+    };
+    let phase = Arc::new(AtomicU8::new(0));
+    let state = phase.clone();
+    let snmp = tokio::spawn(async move {
+        let oid = [1, 3, 6, 1, 4, 1, 2435, 3, 3, 9, 1, 6, 1, 0];
+        let mut input = [0; 512];
+        loop {
+            let (length, sender) = udp.recv_from(&mut input).await.unwrap();
+            let mut answer = Pdu::from_bytes(&input[..length]).unwrap();
+            assert!(matches!(answer.message_type, MessageType::GetRequest));
+            assert_eq!(answer.community, b"test-community");
+            let (requested, value) = answer.varbinds.next().unwrap();
+            assert_eq!(requested, Oid::from(&oid).unwrap());
+            assert!(matches!(value, Value::Null));
+            let busy = state
+                .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok();
+            let mut response = status_frame(24, 0, u8::from(busy));
+            response[4] = b'o';
+            // One BER VarBind for the Brother OID with a 32-byte OCTET STRING value.
+            let mut binding = vec![
+                0x30, 50, 0x06, 14, 0x2b, 6, 1, 4, 1, 0x93, 3, 3, 3, 9, 1, 6, 1, 0, 0x04, 32,
+            ];
+            binding.extend(response);
+            answer.message_type = MessageType::Response;
+            answer.varbinds = Varbinds::from_bytes(&binding);
+            udp.send_to(&answer.to_bytes().unwrap(), sender)
+                .await
+                .unwrap();
+        }
+    });
+    let page = RasterPage::from_physical(Tape::Mm24, &paper(Tape::Mm24)).unwrap();
+    let mut expected = page.encode(true, true, Cut::Full, 1);
+    expected[209] &= 0x7f;
+    let receiver = tokio::spawn(async move {
+        let (mut stream, _) = tcp.accept().await.unwrap();
+        let mut payload = Vec::new();
+        stream.read_to_end(&mut payload).await.unwrap();
+        assert_eq!(payload, expected);
+        phase.store(1, Ordering::Release);
+    });
+    let mut confirmed = Vec::new();
+    network::print_device(&device, &page, 1, Cut::Full, false, timeouts(), |n| {
+        confirmed.push(n)
+    })
+    .await
+    .unwrap();
+    assert_eq!(confirmed, vec![1]);
+    receiver.await.unwrap();
+    snmp.abort();
+}
+
+#[tokio::test]
+async fn manual_fallback_sends_real_bytes_but_leaves_output_unconfirmed() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let page = RasterPage::from_physical(Tape::Mm24, &paper(Tape::Mm24)).unwrap();
+    let mut expected = page.encode(true, true, Cut::Full, 1);
+    expected[209] &= 0x7f;
+    let peer = tokio::spawn(async move {
+        let (mut status_stream, _) = listener.accept().await.unwrap();
+        read_query(&mut status_stream).await;
+        drop(status_stream);
+        let (mut print_stream, _) = listener.accept().await.unwrap();
+        let mut data = Vec::new();
+        print_stream.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, expected);
+    });
+    let device = network::Device {
+        raw: addr,
+        snmp: addr,
+        community: String::new(),
+    };
+    assert!(matches!(
+        network::print_device(&device, &page, 1, Cut::Full, true, timeouts(), |_| panic!()).await,
+        Err(NetworkError::SentUnconfirmed(1))
+    ));
+    peer.await.unwrap();
+}
+
+#[test]
+fn bundled_font_respects_bold_weight() {
+    let mut doc = Template::Ordner.document();
+    let mut rasterizer = Rasterizer::default();
+    let regular = rasterizer.render(&doc).unwrap().paper;
+    if let Content::Text { bold, .. } = &mut doc.objects[0].content {
+        *bold = true;
+    }
+    let bold = rasterizer.render(&doc).unwrap().paper;
+    assert_ne!(regular, bold);
+    assert!(
+        bold.pixels().filter(|pixel| pixel[0] == 0).count()
+            > regular.pixels().filter(|pixel| pixel[0] == 0).count()
+    );
+}

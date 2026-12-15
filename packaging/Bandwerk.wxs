@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Bandwerk" Language="1031" Version="1.0.0" Manufacturer="Bandwerk"
+           UpgradeCode="4BA1CCC4-6504-4C6C-81D1-CAF3119C2740">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" />
+    <MajorUpgrade DowngradeErrorMessage="Eine neuere Version von Bandwerk ist bereits installiert." />
+    <MediaTemplate EmbedCab="yes" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="Bandwerk">
+          <Component Id="Editor" Guid="A712B42D-67F1-4751-B33F-25B508DD69FD" Win64="yes">
+            <File Id="BandwerkExe" Source="$(var.AppExe)" KeyPath="yes" Name="Bandwerk.exe">
+              <Shortcut Id="BandwerkShortcut" Directory="ProgramMenuFolder" Name="Bandwerk"
+                        Description="Etiketten für den Brother PT-P900W gestalten und drucken"
+                        WorkingDirectory="INSTALLFOLDER" Advertise="yes" />
+            </File>
+          </Component>
+          <Component Id="Licenses" Guid="15F2EDB1-36D6-48C9-974D-006D93D73069" Win64="yes">
+            <File Id="FontLicense" Source="$(var.AssetDir)/OFL-NotoSans.txt" KeyPath="yes" />
+            <File Id="InputLicense" Source="$(var.AssetDir)/LICENSE-GPUI-INPUT" />
+            <File Id="DependencyNotices" Source="$(var.AssetDir)/THIRD-PARTY-NOTICES.txt" />
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder" />
+    </Directory>
+    <Feature Id="Complete" Title="Bandwerk" Level="1">
+      <ComponentRef Id="Editor" />
+      <ComponentRef Id="Licenses" />
+    </Feature>
+  </Product>
+</Wix>

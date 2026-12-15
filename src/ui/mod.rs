@@ -1,0 +1,1274 @@
+mod input;
+mod layout;
+
+use std::{
+    net::IpAddr,
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context as _, Result, ensure};
+use bandwerk::{
+    document::{
+        Alignment, Content, Document, Guide, Object, Orientation, Rect, Shape, Symbol, Tape,
+        Template,
+    },
+    network::{self, Command, Event, FoundPrinter, JobTicket},
+    protocol::{Cut, RasterPage, Status},
+    raster::{self, RasterLabel, Rasterizer},
+    storage::{self, Profile, Settings},
+};
+use gpui::{prelude::*, *};
+use input::TextInput;
+use tokio::sync::mpsc;
+
+pub fn run() -> Result<()> {
+    let platform = gpui_platform_windows::WindowsPlatform::new(false)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let (commands, events) = network::worker(&runtime);
+    let initial_path = std::env::args_os().nth(1).map(PathBuf::from);
+    Application::with_platform(Rc::new(platform)).run(move |cx| {
+        input::bind(cx);
+        let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+        let opening = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(970.), px(620.))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Bandwerk".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            |window, cx| {
+                let view =
+                    cx.new(|cx| Editor::new(runtime, commands, events, initial_path, window, cx));
+                let weak = view.downgrade();
+                window.on_window_should_close(cx, move |window, cx| {
+                    weak.update(cx, |editor, cx| {
+                        if editor.needs_close_confirmation() {
+                            editor.confirm(Change::Quit, window, cx);
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .unwrap_or(true)
+                });
+                view
+            },
+        );
+        cx.spawn(async move |cx| match opening.await {
+            Ok(window) => {
+                let _ = window.update(cx, |editor, window, cx| {
+                    window.focus(&editor.focus, cx);
+                    cx.activate(true);
+                });
+            }
+            Err(error) => {
+                let _ = cx.update(|cx| {
+                    show_startup_error(&error.to_string());
+                    cx.quit();
+                });
+            }
+        })
+        .detach();
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+    });
+    Ok(())
+}
+
+fn show_startup_error(message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+    let message = format!("Fenster konnte nicht geöffnet werden.\n\n{message}\0")
+        .encode_utf16()
+        .collect::<Vec<_>>();
+    let title: Vec<u16> = "Bandwerk\0".encode_utf16().collect();
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            message.as_ptr(),
+            title.as_ptr(),
+            MB_ICONERROR,
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Change {
+    New,
+    Open,
+    OpenTemplate,
+    Template(Template),
+    Quit,
+}
+
+#[derive(Clone, Copy)]
+enum FileAction {
+    Open,
+    OpenTemplate,
+    Import,
+    Save,
+    SaveAs,
+    SaveTemplate,
+    Export,
+}
+
+enum Modal {
+    Form(Form),
+    Templates,
+    Queue,
+    Confirm(Change),
+}
+
+struct Form {
+    kind: FormKind,
+    fields: Vec<(&'static str, Entity<TextInput>)>,
+}
+
+enum FormKind {
+    Document {
+        tape: Tape,
+        auto: bool,
+        orientation: Orientation,
+    },
+    Object {
+        id: u64,
+        content: Content,
+    },
+    Printer,
+    Print {
+        cut: Cut,
+        manual_media: bool,
+    },
+    Guides,
+}
+
+struct Drag {
+    before: Document,
+    origin: Point<Pixels>,
+    start: Rect,
+    resize: bool,
+    updated_at: Instant,
+}
+
+struct Job {
+    id: u64,
+    name: String,
+    printer: IpAddr,
+    copies: u8,
+    confirmed: u8,
+    phase: JobPhase,
+    ticket: JobTicket,
+}
+
+enum JobPhase {
+    Queued,
+    Sending,
+    Complete,
+    Cancelled,
+    Unconfirmed(u8),
+    Failed(String),
+}
+
+struct Editor {
+    focus: FocusHandle,
+    document: Document,
+    saved: Document,
+    path: Option<PathBuf>,
+    selected: Option<u64>,
+    undo: Vec<Document>,
+    redo: Vec<Document>,
+    drag: Option<Drag>,
+    rasterizer: Rasterizer,
+    families: Vec<String>,
+    raster: Option<RasterLabel>,
+    preview: Option<Arc<RenderImage>>,
+    issues: Vec<String>,
+    settings: Settings,
+    message: String,
+    error: bool,
+    modal: Option<Modal>,
+    form_error: Option<String>,
+    _runtime: tokio::runtime::Runtime,
+    commands: mpsc::Sender<Command>,
+    found: Vec<FoundPrinter>,
+    discovering: bool,
+    statuses: std::collections::BTreeMap<IpAddr, Result<Status, String>>,
+    pending_status: Option<IpAddr>,
+    jobs: Vec<Job>,
+    next_job: u64,
+}
+
+impl Editor {
+    fn new(
+        runtime: tokio::runtime::Runtime,
+        commands: mpsc::Sender<Command>,
+        mut events: mpsc::UnboundedReceiver<Event>,
+        initial_path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let rasterizer = Rasterizer::default();
+        let families = rasterizer.families();
+        let document = Document::default();
+        let mut editor = Self {
+            focus: cx.focus_handle(),
+            document: document.clone(),
+            saved: document,
+            path: None,
+            selected: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            drag: None,
+            rasterizer,
+            families,
+            raster: None,
+            preview: None,
+            issues: Vec::new(),
+            settings: Settings::default(),
+            message: "Bereit".into(),
+            error: false,
+            modal: None,
+            form_error: None,
+            _runtime: runtime,
+            commands,
+            found: Vec::new(),
+            discovering: false,
+            statuses: Default::default(),
+            pending_status: None,
+            jobs: Vec::new(),
+            next_job: 1,
+        };
+        match storage::load_settings() {
+            Ok(settings) => editor.settings = settings,
+            Err(error) => editor.report_error(error),
+        }
+        if let Some(path) = initial_path {
+            match storage::open_document(&path) {
+                Ok(document) => editor.set_document(document, Some(path), window, cx),
+                Err(error) => editor.report_error(error),
+            }
+        }
+        editor.refresh(window, cx);
+        if let Some(ip) = editor.settings.selected {
+            editor.check(ip);
+        } else {
+            editor.discover();
+        }
+        cx.spawn(async move |editor, cx| {
+            while let Some(event) = events.recv().await {
+                if editor
+                    .update(cx, |editor, cx| {
+                        editor.receive(event);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        editor
+    }
+
+    fn dirty(&self) -> bool {
+        self.document != self.saved
+    }
+
+    fn needs_close_confirmation(&self) -> bool {
+        self.dirty()
+            || self
+                .jobs
+                .iter()
+                .any(|job| matches!(job.phase, JobPhase::Queued | JobPhase::Sending))
+    }
+
+    fn report_error(&mut self, error: impl std::fmt::Display) {
+        self.message = error.to_string();
+        self.error = true;
+    }
+
+    fn report(&mut self, message: impl Into<String>) {
+        self.message = message.into();
+        self.error = false;
+    }
+
+    fn title(&self) -> String {
+        self.path
+            .as_ref()
+            .and_then(|path| path.file_stem())
+            .map_or_else(
+                || "Unbenanntes Etikett".into(),
+                |name| name.to_string_lossy().to_string(),
+            )
+    }
+
+    fn save_settings(&mut self) {
+        if let Err(error) = storage::save_settings(&self.settings) {
+            self.report_error(error);
+        }
+    }
+
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(previous) = self.preview.take() {
+            let _ = window.drop_image(previous);
+        }
+        match self.rasterizer.render(&self.document) {
+            Ok(raster) => {
+                let (w, h) = raster.paper.dimensions();
+                let rgba = image::RgbaImage::from_fn(w, h, |x, y| {
+                    let dot = raster.paper.get_pixel(x, y).0[0];
+                    image::Rgba([dot, dot, dot, 255])
+                });
+                self.preview = Some(Arc::new(RenderImage::new(smallvec::smallvec![
+                    image::Frame::new(rgba)
+                ])));
+                self.issues = raster.code_errors.clone();
+                let clipped = self.document.clipped();
+                if !clipped.is_empty() {
+                    self.issues.push(format!(
+                        "{} Objekt(e) liegen teilweise außerhalb der Druckfläche.",
+                        clipped.len()
+                    ));
+                }
+                self.raster = Some(raster);
+            }
+            Err(error) => {
+                self.report_error(&error);
+                self.raster = None;
+                self.issues = vec![error.to_string()];
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_document(
+        &mut self,
+        document: Document,
+        path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.document = document.clone();
+        self.saved = document;
+        self.path = path;
+        self.selected = None;
+        self.modal = None;
+        self.drag = None;
+        self.undo.clear();
+        self.redo.clear();
+        self.refresh(window, cx);
+    }
+
+    fn checkpoint(&mut self, before: Document) {
+        if self.document != before {
+            self.undo.push(before);
+            self.redo.clear();
+            if self.undo.len() > 48 {
+                self.undo.remove(0);
+            }
+        }
+    }
+
+    fn edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Document),
+    ) -> Result<()> {
+        let before = self.document.clone();
+        change(&mut self.document);
+        if let Err(error) = self.document.validate() {
+            self.document = before;
+            return Err(error);
+        }
+        self.checkpoint(before);
+        self.refresh(window, cx);
+        Ok(())
+    }
+
+    fn history(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (from, to) = if redo {
+            (&mut self.redo, &mut self.undo)
+        } else {
+            (&mut self.undo, &mut self.redo)
+        };
+        if let Some(document) = from.pop() {
+            to.push(std::mem::replace(&mut self.document, document));
+            if self.selected_object().is_none() {
+                self.selected = None;
+            }
+            self.refresh(window, cx);
+        }
+    }
+
+    fn selected_object(&self) -> Option<&Object> {
+        self.selected
+            .and_then(|id| self.document.objects.iter().find(|object| object.id == id))
+    }
+
+    fn insert(&mut self, content: Content, window: &mut Window, cx: &mut Context<Self>) {
+        let rect = self.document.printable();
+        let (w, h): (f32, f32) = match &content {
+            Content::Qr(_) => (15., 15.),
+            Content::Symbol(_) => (8., 8.),
+            Content::Barcode(_) | Content::Text { .. } => (32., 7.),
+            Content::Shape {
+                shape: Shape::Line, ..
+            } => (20., 2.),
+            _ => (16., 9.),
+        };
+        let w = w.min(rect.w);
+        let h = h.min(rect.h);
+        let bounds = Rect {
+            x: rect.x + (rect.w - w) / 2.,
+            y: rect.y + (rect.h - h) / 2.,
+            w,
+            h,
+        };
+        let mut id = 0;
+        match self.edit(window, cx, |document| id = document.insert(bounds, content)) {
+            Ok(()) => self.selected = Some(id),
+            Err(error) => self.report_error(error),
+        }
+        cx.notify();
+    }
+
+    fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(object) = self.selected_object().filter(|o| !o.locked) {
+            let id = object.id;
+            let _ = self.edit(window, cx, |doc| doc.objects.retain(|o| o.id != id));
+            self.selected = None;
+            cx.notify();
+        }
+    }
+
+    fn layer(&mut self, id: u64, action: LayerAction, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.edit(window, cx, |doc| {
+            if let Some(index) = doc.objects.iter().position(|o| o.id == id) {
+                match action {
+                    LayerAction::Show => doc.objects[index].hidden ^= true,
+                    LayerAction::Lock => doc.objects[index].locked ^= true,
+                    LayerAction::Up if index + 1 < doc.objects.len() => {
+                        doc.objects.swap(index, index + 1)
+                    }
+                    LayerAction::Down if index > 0 => doc.objects.swap(index, index - 1),
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    fn align(
+        &mut self,
+        horizontal: Option<Alignment>,
+        vertical: Option<Alignment>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(object) = self.selected_object().filter(|o| !o.locked) {
+            let id = object.id;
+            let area = self.document.printable();
+            let position = |align, start, span, own| match align {
+                Alignment::Left => start,
+                Alignment::Center => start + (span - own) / 2.,
+                Alignment::Right => start + span - own,
+            };
+            let _ = self.edit(window, cx, |doc| {
+                if let Some(o) = doc.objects.iter_mut().find(|object| object.id == id) {
+                    if let Some(alignment) = horizontal {
+                        o.bounds.x = position(alignment, area.x, area.w, o.bounds.w);
+                    }
+                    if let Some(alignment) = vertical {
+                        o.bounds.y = position(alignment, area.y, area.h, o.bounds.h);
+                    }
+                }
+            });
+        }
+    }
+
+    fn scale(&self) -> f32 {
+        7. * self.settings.zoom
+    }
+
+    fn start_drag(
+        &mut self,
+        id: u64,
+        resize: bool,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        window.focus(&self.focus, cx);
+        self.selected = Some(id);
+        if event.click_count == 2 && !resize {
+            self.object_form(window, cx);
+            return;
+        }
+        if let Some(object) = self.selected_object().filter(|o| !o.locked) {
+            self.drag = Some(Drag {
+                before: self.document.clone(),
+                origin: event.position,
+                start: object.bounds,
+                resize,
+                updated_at: Instant::now(),
+            });
+        }
+        cx.notify();
+    }
+
+    fn drag(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.end_drag(window, cx);
+            return;
+        }
+        let scale = self.scale();
+        let snap = self.settings.snap && !event.modifiers.alt;
+        let size = self.document.size_mm();
+        let Some(drag) = &mut self.drag else {
+            return;
+        };
+        let delta = event.position - drag.origin;
+        let (dx, dy) = (f32::from(delta.x) / scale, f32::from(delta.y) / scale);
+        let adjust = |value: f32, vertical: bool| {
+            if !snap {
+                return value;
+            }
+            let nearest = self
+                .document
+                .guides
+                .iter()
+                .filter_map(|guide| match (guide, vertical) {
+                    (Guide::Vertical(v), true) | (Guide::Horizontal(v), false) => Some(*v),
+                    _ => None,
+                })
+                .min_by(|a, b| (a - value).abs().total_cmp(&(b - value).abs()));
+            nearest
+                .filter(|v| (v - value).abs() <= 0.65)
+                .unwrap_or_else(|| value.round())
+        };
+        let bounds = if drag.resize {
+            Rect {
+                w: (adjust(drag.start.right() + dx, true) - drag.start.x).clamp(0.3, 1000.),
+                h: (adjust(drag.start.bottom() + dy, false) - drag.start.y).clamp(0.3, 1000.),
+                ..drag.start
+            }
+        } else {
+            Rect {
+                x: adjust(drag.start.x + dx, true).clamp(0., (size.0 - 0.3).max(0.)),
+                y: adjust(drag.start.y + dy, false).clamp(0., (size.1 - 0.3).max(0.)),
+                ..drag.start
+            }
+        };
+        if let Some(object) = self
+            .document
+            .objects
+            .iter_mut()
+            .find(|o| Some(o.id) == self.selected)
+        {
+            if object.bounds == bounds {
+                return;
+            }
+            object.bounds = bounds;
+            if drag.updated_at.elapsed() >= Duration::from_millis(28) {
+                drag.updated_at = Instant::now();
+                self.refresh(window, cx);
+            } else {
+                cx.notify();
+            }
+        }
+    }
+
+    fn end_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(drag) = self.drag.take() {
+            match self.document.validate() {
+                Ok(()) => self.checkpoint(drag.before),
+                Err(error) => {
+                    self.document = drag.before;
+                    self.report_error(error);
+                }
+            }
+            self.refresh(window, cx);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LayerAction {
+    Show,
+    Lock,
+    Up,
+    Down,
+}
+
+impl Editor {
+    fn send(&mut self, command: Command) -> bool {
+        if self.commands.try_send(command).is_ok() {
+            true
+        } else {
+            self.report_error("Die Warteschlange ist voll oder wurde beendet.");
+            false
+        }
+    }
+
+    fn discover(&mut self) {
+        if !self.discovering && self.send(Command::Discover) {
+            self.discovering = true;
+            self.report("Suche nach PT-P900W im lokalen Netzwerk …");
+        }
+    }
+
+    fn check(&mut self, address: IpAddr) {
+        let device = self.device(address);
+        if self.pending_status != Some(address) && self.send(Command::Check(device)) {
+            self.pending_status = Some(address);
+        }
+    }
+
+    fn device(&self, address: IpAddr) -> network::Device {
+        let community = self
+            .settings
+            .profiles
+            .iter()
+            .find(|p| p.address == address)
+            .map_or_else(
+                || network::DEFAULT_COMMUNITY.into(),
+                |p| p.community.clone(),
+            );
+        network::Device::new(address, community)
+    }
+
+    fn select_printer(&mut self, address: IpAddr, name: String) {
+        let community = self.device(address).community;
+        self.save_profile(address, name, community);
+    }
+
+    fn save_profile(&mut self, address: IpAddr, name: String, community: String) {
+        if let Some(profile) = self
+            .settings
+            .profiles
+            .iter_mut()
+            .find(|p| p.address == address)
+        {
+            profile.name = name;
+            profile.community = community;
+        } else {
+            self.settings.profiles.push(Profile {
+                address,
+                name,
+                community,
+            });
+        }
+        self.settings.selected = Some(address);
+        self.save_settings();
+        self.check(address);
+    }
+
+    fn receive(&mut self, event: Event) {
+        match event {
+            Event::Status { address, result } => {
+                if self.pending_status == Some(address) {
+                    self.pending_status = None;
+                }
+                self.statuses
+                    .insert(address, result.map_err(|error| error.to_string()));
+            }
+            Event::Discovery(result) => {
+                self.discovering = false;
+                match result {
+                    Ok(found) => {
+                        for printer in &found {
+                            self.statuses.insert(printer.address, Ok(printer.status));
+                        }
+                        self.report(if found.is_empty() {
+                            "Kein PT-P900W über Bonjour gefunden. Eine IP-Adresse kann manuell hinzugefügt werden.".into()
+                        } else { format!("{} Drucker gefunden.", found.len()) });
+                        self.found = found;
+                    }
+                    Err(error) => {
+                        self.report_error(format!("Netzwerksuche fehlgeschlagen. {error}"))
+                    }
+                }
+            }
+            Event::Started(id) => {
+                if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
+                    job.phase = JobPhase::Sending;
+                }
+            }
+            Event::Progress(id, confirmed) => {
+                if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
+                    job.confirmed = confirmed;
+                }
+            }
+            Event::Finished(id, result) => {
+                if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
+                    let copies = job.copies;
+                    let address = job.printer;
+                    match result {
+                        Ok(()) => {
+                            job.phase = JobPhase::Complete;
+                            self.report(format!("{copies} Kopie(n) vom Drucker bestätigt."));
+                        }
+                        Err(network::NetworkError::SentUnconfirmed(sent)) => {
+                            job.phase = JobPhase::Unconfirmed(sent);
+                            self.report(format!(
+                                "{sent} Kopie(n) übertragen. Ausgabe am Drucker prüfen."
+                            ));
+                        }
+                        Err(error) => {
+                            job.phase = JobPhase::Failed(error.to_string());
+                            self.report_error(error);
+                        }
+                    }
+                    self.check(address);
+                }
+            }
+            Event::Cancelled(id) => {
+                if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
+                    job.phase = JobPhase::Cancelled;
+                }
+            }
+        }
+    }
+
+    fn enqueue(&mut self, copies: u8, cut: Cut, manual_media: bool) -> Result<()> {
+        ensure!(
+            (1..=99).contains(&copies),
+            "Bitte 1 bis 99 Kopien eingeben."
+        );
+        let address = self
+            .settings
+            .selected
+            .context("Wählen Sie unter „Drucker“ ein Druckerprofil.")?;
+        ensure!(
+            self.document.objects.iter().any(|o| !o.hidden),
+            "Das Etikett enthält keine sichtbaren Objekte."
+        );
+        let raster = self
+            .raster
+            .as_ref()
+            .context("Die Vorschau konnte nicht gerastert werden.")?;
+        ensure!(
+            raster.code_errors.is_empty(),
+            "{}",
+            raster.code_errors.join(" ")
+        );
+        ensure!(
+            raster.paper.pixels().any(|p| p[0] == 0),
+            "Der Druckbereich enthält keine druckbaren Punkte."
+        );
+        let page = RasterPage::from_physical(
+            self.document.tape,
+            &raster.physical(self.document.orientation),
+        )?;
+        let id = self.next_job;
+        let ticket = JobTicket::new();
+        let device = self.device(address);
+        ensure!(
+            self.send(Command::Print {
+                id,
+                device,
+                page,
+                copies,
+                cut,
+                manual_media,
+                ticket: ticket.clone()
+            }),
+            "Druckwarteschlange voll."
+        );
+        self.next_job += 1;
+        if self.jobs.len() >= 80 {
+            self.jobs
+                .retain(|job| matches!(job.phase, JobPhase::Queued | JobPhase::Sending));
+        }
+        self.jobs.insert(
+            0,
+            Job {
+                id,
+                name: self.title(),
+                printer: address,
+                copies,
+                confirmed: 0,
+                phase: JobPhase::Queued,
+                ticket,
+            },
+        );
+        self.settings.copies = copies;
+        self.settings.cut = cut;
+        self.report(format!("Auftrag {id} zur Warteschlange hinzugefügt."));
+        self.save_settings();
+        Ok(())
+    }
+
+    fn confirm(&mut self, action: Change, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dirty() || (matches!(action, Change::Quit) && self.needs_close_confirmation()) {
+            self.modal = Some(Modal::Confirm(action));
+            self.form_error = None;
+            window.focus(&self.focus, cx);
+            cx.notify();
+        } else {
+            self.change(action, window, cx);
+        }
+    }
+
+    fn change(&mut self, action: Change, window: &mut Window, cx: &mut Context<Self>) {
+        self.modal = None;
+        match action {
+            Change::New => {
+                self.report("Neues Etikett");
+                self.set_document(Document::default(), None, window, cx);
+            }
+            Change::Open => self.file_dialog(FileAction::Open, window, cx),
+            Change::OpenTemplate => self.file_dialog(FileAction::OpenTemplate, window, cx),
+            Change::Template(template) => {
+                self.report(format!("Vorlage gewählt · {}", template.name()));
+                self.set_document(template.document(), None, window, cx);
+                self.saved = Document::default();
+            }
+            Change::Quit => window.remove_window(),
+        }
+        cx.notify();
+    }
+
+    fn file_dialog(&mut self, action: FileAction, window: &mut Window, cx: &mut Context<Self>) {
+        if let (FileAction::Save, Some(path)) = (action, self.path.clone()) {
+            self.process_file(action, path, window, cx);
+            return;
+        }
+        let open = matches!(
+            action,
+            FileAction::Open | FileAction::OpenTemplate | FileAction::Import
+        );
+        let extension = match action {
+            FileAction::SaveTemplate => "bandvorlage",
+            FileAction::Export => "png",
+            _ => "bandwerk",
+        };
+        let prompt = match action {
+            FileAction::Import => "Bild auswählen",
+            FileAction::OpenTemplate => "Bandwerk-Vorlage öffnen",
+            _ => "Bandwerk-Etikett öffnen",
+        };
+        if open {
+            let paths = cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some(prompt.into()),
+            });
+            cx.spawn_in(window, async move |editor, cx| {
+                let response = paths.await;
+                let _ = editor.update_in(cx, |editor, window, cx| {
+                    match response {
+                        Ok(Ok(Some(paths))) => {
+                            if let Some(path) = paths.into_iter().next() {
+                                editor.process_file(action, path, window, cx);
+                            }
+                        }
+                        Ok(Err(error)) => editor.report_error(error),
+                        _ => {}
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else {
+            let directory = self
+                .path
+                .as_ref()
+                .and_then(|path| path.parent())
+                .map(std::path::Path::to_path_buf)
+                .or_else(|| {
+                    std::env::var_os("USERPROFILE")
+                        .map(|home| PathBuf::from(home).join("Documents"))
+                })
+                .filter(|path| path.is_dir())
+                .unwrap_or_default();
+            let suggested = format!("{}.{extension}", self.title());
+            let path = cx.prompt_for_new_path(&directory, Some(&suggested));
+            cx.spawn_in(window, async move |editor, cx| {
+                let response = path.await;
+                let _ = editor.update_in(cx, |editor, window, cx| {
+                    match response {
+                        Ok(Ok(Some(mut path))) => {
+                            if path.extension().is_none() {
+                                // Let the save dialog own the selected filename and any overwrite prompt.
+                                if path.with_extension(extension).exists() {
+                                    editor.report_error(format!("Es gibt bereits eine Datei mit der Endung .{extension}. Wählen Sie diese im Speicherdialog aus."));
+                                    cx.notify();
+                                    return;
+                                }
+                                path.set_extension(extension);
+                            }
+                            editor.process_file(action, path, window, cx);
+                        }
+                        Ok(Err(error)) => editor.report_error(error),
+                        _ => {}
+                    }
+                    cx.notify();
+                });
+            }).detach();
+        }
+    }
+
+    fn process_file(
+        &mut self,
+        action: FileAction,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let result = (|| -> Result<()> {
+            match action {
+                FileAction::Open | FileAction::OpenTemplate => {
+                    let document = storage::open_document(&path)?;
+                    // Validate the embedded images and preview before replacing the current work.
+                    let raster = self.rasterizer.render(&document)?;
+                    let is_template = matches!(action, FileAction::OpenTemplate)
+                        || path
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("bandvorlage"));
+                    if !is_template {
+                        self.report("Etikett geöffnet.");
+                    }
+                    self.set_document(document, (!is_template).then_some(path), window, cx);
+                    if is_template {
+                        self.saved = Document::default();
+                        self.report("Vorlage geöffnet.");
+                    }
+                    drop(raster);
+                }
+                FileAction::Import => {
+                    let content = raster::import_image(&path)?;
+                    self.insert(content, window, cx);
+                }
+                FileAction::Save | FileAction::SaveAs | FileAction::SaveTemplate => {
+                    storage::save_document(&path, &self.document)?;
+                    if matches!(action, FileAction::SaveTemplate) {
+                        self.report("Vorlage gespeichert.");
+                    } else {
+                        self.saved = self.document.clone();
+                        self.path = Some(path);
+                        self.report("Etikett gespeichert.");
+                    }
+                }
+                FileAction::Export => {
+                    let raster = self
+                        .raster
+                        .as_ref()
+                        .context("Die Vorschau konnte nicht gerastert werden.")?;
+                    ensure!(
+                        raster.code_errors.is_empty(),
+                        "{}",
+                        raster.code_errors.join(" ")
+                    );
+                    storage::write_atomic(&path, &raster.png()?)?;
+                    self.report("PNG mit 360 dpi exportiert.");
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.report_error(error);
+        }
+        cx.notify();
+    }
+
+    fn form(
+        &mut self,
+        kind: FormKind,
+        fields: Vec<(&'static str, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fields = fields
+            .into_iter()
+            .map(|(name, value)| {
+                let dark = self.settings.dark;
+                let entity = cx.new(|cx| TextInput::new(cx, value, dark));
+                (name, entity)
+            })
+            .collect::<Vec<_>>();
+        if let Some((_, first)) = fields.first() {
+            window.focus(&first.focus_handle(cx), cx);
+        }
+        self.form_error = None;
+        self.modal = Some(Modal::Form(Form { kind, fields }));
+        cx.notify();
+    }
+
+    fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.modal = None;
+        self.form_error = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn document_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let document = &self.document;
+        self.form(
+            FormKind::Document {
+                tape: document.tape,
+                auto: document.manual_length.is_none(),
+                orientation: document.orientation,
+            },
+            vec![
+                ("Länge (mm)", format_mm(document.length())),
+                ("Längsrand je Seite (mm)", format_mm(document.margin_along)),
+                (
+                    "Zusätzlicher Querrand je Seite (mm)",
+                    format_mm(document.margin_across),
+                ),
+            ],
+            window,
+            cx,
+        );
+    }
+
+    fn object_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(object) = self.selected_object().filter(|o| !o.locked).cloned() else {
+            return;
+        };
+        let b = object.bounds;
+        let mut fields = vec![
+            ("X (mm)", format_mm(b.x)),
+            ("Y (mm)", format_mm(b.y)),
+            ("Breite (mm)", format_mm(b.w)),
+            ("Höhe (mm)", format_mm(b.h)),
+        ];
+        match &object.content {
+            Content::Text {
+                value,
+                family,
+                points,
+                ..
+            } => fields.extend([
+                ("Text", value.replace('\n', "\\n")),
+                ("Schriftfamilie", family.clone()),
+                ("Schriftgröße (pt)", format_mm(*points)),
+            ]),
+            Content::Barcode(value) | Content::Qr(value) => fields.push(("Inhalt", value.clone())),
+            Content::Shape { stroke_mm, .. } => {
+                fields.push(("Strichstärke (mm)", format_mm(*stroke_mm)))
+            }
+            _ => {}
+        }
+        self.form(
+            FormKind::Object {
+                id: object.id,
+                content: object.content,
+            },
+            fields,
+            window,
+            cx,
+        );
+    }
+
+    fn printer_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self
+            .settings
+            .profiles
+            .iter()
+            .find(|p| Some(p.address) == self.settings.selected);
+        let name = active.map_or_else(|| "Brother PT-P900W".into(), |p| p.name.clone());
+        let ip = active.map_or_else(String::new, |p| p.address.to_string());
+        let community = active.map_or_else(
+            || network::DEFAULT_COMMUNITY.into(),
+            |p| p.community.clone(),
+        );
+        self.form(
+            FormKind::Printer,
+            vec![
+                ("Profilname", name),
+                ("IP-Adresse", ip),
+                ("SNMP-Community", community),
+            ],
+            window,
+            cx,
+        );
+        if self.found.is_empty() {
+            self.discover();
+        }
+    }
+
+    fn print_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.form(
+            FormKind::Print {
+                cut: self.settings.cut,
+                manual_media: false,
+            },
+            vec![("Kopien", self.settings.copies.to_string())],
+            window,
+            cx,
+        );
+    }
+
+    fn apply_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Modal::Form(form)) = self.modal.take() else {
+            return;
+        };
+        let values = form
+            .fields
+            .iter()
+            .map(|(_, f)| f.read(cx).value())
+            .collect::<Vec<_>>();
+        let result = (|| -> Result<()> {
+            match &form.kind {
+                FormKind::Document {
+                    tape,
+                    auto,
+                    orientation,
+                } => {
+                    let length = if *auto {
+                        None
+                    } else {
+                        Some(number(&values[0])?)
+                    };
+                    let along = number(&values[1])?;
+                    let across = number(&values[2])?;
+                    self.edit(window, cx, |doc| {
+                        doc.tape = *tape;
+                        doc.manual_length = length;
+                        doc.orientation = *orientation;
+                        doc.margin_along = along;
+                        doc.margin_across = across;
+                    })?;
+                }
+                FormKind::Object { id, content } => {
+                    let bounds = Rect {
+                        x: number(&values[0])?,
+                        y: number(&values[1])?,
+                        w: number(&values[2])?,
+                        h: number(&values[3])?,
+                    };
+                    let mut content = content.clone();
+                    match &mut content {
+                        Content::Text {
+                            value,
+                            family,
+                            points,
+                            ..
+                        } => {
+                            *value = values[4].replace("\\n", "\n");
+                            *family = self.families.iter().find(|f| f.eq_ignore_ascii_case(values[5].trim()))
+                                .cloned().context("Diese Schriftfamilie ist nicht installiert. Wählen Sie eine lokale Schrift oder Noto Sans.")?;
+                            *points = number(&values[6])?;
+                        }
+                        Content::Barcode(value) | Content::Qr(value) => {
+                            value.clone_from(&values[4])
+                        }
+                        Content::Shape { stroke_mm, .. } => *stroke_mm = number(&values[4])?,
+                        _ => {}
+                    }
+                    let id = *id;
+                    self.edit(window, cx, |doc| {
+                        if let Some(object) = doc.objects.iter_mut().find(|o| o.id == id) {
+                            object.bounds = bounds;
+                            object.content = content;
+                        }
+                    })?;
+                }
+                FormKind::Printer => {
+                    let name = values[0].trim();
+                    ensure!(
+                        !name.is_empty() && name.len() <= 120,
+                        "Geben Sie einen Profilnamen ein (maximal 120 Bytes)."
+                    );
+                    let ip = values[1]
+                        .trim()
+                        .parse::<IpAddr>()
+                        .context("Geben Sie eine gültige IPv4- oder IPv6-Adresse ein.")?;
+                    ensure!(
+                        !ip.is_unspecified()
+                            && !ip.is_multicast()
+                            && ip != IpAddr::V4(std::net::Ipv4Addr::BROADCAST),
+                        "Diese IP-Adresse kann keinem Drucker zugewiesen werden."
+                    );
+                    let community = values[2].trim();
+                    ensure!(
+                        community.len() <= 64,
+                        "SNMP-Community darf höchstens 64 Bytes enthalten."
+                    );
+                    self.save_profile(ip, name.into(), community.into());
+                }
+                FormKind::Print { cut, manual_media } => self.enqueue(
+                    values[0]
+                        .trim()
+                        .parse()
+                        .context("Bitte 1 bis 99 Kopien eingeben.")?,
+                    *cut,
+                    *manual_media,
+                )?,
+                FormKind::Guides => {
+                    let x = optional_number(&values[0])?;
+                    let y = optional_number(&values[1])?;
+                    let (w, h) = self.document.size_mm();
+                    ensure!(
+                        x.is_none_or(|x| (0. ..=w).contains(&x))
+                            && y.is_none_or(|y| (0. ..=h).contains(&y)),
+                        "Hilfslinien müssen innerhalb des Etiketts liegen."
+                    );
+                    ensure!(
+                        x.is_some() || y.is_some(),
+                        "Geben Sie mindestens eine Position ein."
+                    );
+                    self.edit(window, cx, |doc| {
+                        if let Some(x) = x {
+                            doc.guides.push(Guide::Vertical(x));
+                        }
+                        if let Some(y) = y {
+                            doc.guides.push(Guide::Horizontal(y));
+                        }
+                    })?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.form_error = Some(error.to_string());
+            self.modal = Some(Modal::Form(form));
+        } else {
+            self.close_modal(window, cx);
+        }
+        cx.notify();
+    }
+}
+
+fn format_mm(value: f32) -> String {
+    format!("{value:.2}")
+        .replace('.', ",")
+        .trim_end_matches('0')
+        .trim_end_matches(',')
+        .to_string()
+}
+
+fn number(value: &str) -> Result<f32> {
+    let v: f32 = value
+        .trim()
+        .replace(',', ".")
+        .parse()
+        .context("Geben Sie gültige Zahlen ein.")?;
+    ensure!(v.is_finite(), "Geben Sie gültige Zahlen ein.");
+    Ok(v)
+}
+
+fn optional_number(value: &str) -> Result<Option<f32>> {
+    if value.trim().is_empty() {
+        Ok(None)
+    } else {
+        number(value).map(Some)
+    }
+}
