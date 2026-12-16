@@ -4,7 +4,8 @@ use anyhow::{Context, Result, ensure};
 use barcoders::sym::code128::Code128;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cosmic_text::{
-    Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap,
+    Align, Attrs, Buffer, CacheKeyFlags, Color, Family, FontSystem, Metrics, Shaping, Style,
+    SwashCache, Weight, Wrap,
 };
 use image::{DynamicImage, GrayImage, ImageFormat, ImageReader, Luma, RgbaImage};
 
@@ -12,9 +13,11 @@ use crate::document::{
     Alignment, Content, DOTS_PER_MM, Document, MAX_IMAGE_BYTES, Orientation, Rect, Shape, Symbol,
 };
 
-const FONTS: [&[u8]; 2] = [
+const FONTS: [&[u8]; 4] = [
     include_bytes!("../assets/NotoSans-Regular.ttf"),
     include_bytes!("../assets/NotoSans-Bold.ttf"),
+    include_bytes!("../assets/NotoSans-Italic.ttf"),
+    include_bytes!("../assets/NotoSans-BoldItalic.ttf"),
 ];
 
 pub struct Rasterizer {
@@ -69,6 +72,34 @@ impl Rasterizer {
         families
     }
 
+    fn text_attrs<'a>(&self, family: &'a str, bold: bool, italic: bool) -> Attrs<'a> {
+        let weight = if bold { Weight::BOLD } else { Weight::NORMAL };
+        let attrs = Attrs::new().family(Family::Name(family)).weight(weight);
+        if !italic {
+            return attrs;
+        }
+
+        let slanted_face = self
+            .fonts
+            .db()
+            .faces()
+            .filter(|face| {
+                face.style != Style::Normal
+                    && face.stretch == attrs.stretch
+                    && face.families.iter().any(|(name, _)| name == family)
+            })
+            .min_by_key(|face| {
+                (
+                    face.weight.0.abs_diff(weight.0),
+                    face.style != Style::Italic,
+                )
+            });
+        match slanted_face {
+            Some(face) => attrs.style(face.style),
+            None => attrs.cache_key_flags(CacheKeyFlags::FAKE_ITALIC),
+        }
+    }
+
     pub fn render(&mut self, document: &Document) -> Result<RasterLabel> {
         document.validate()?;
         let (length, width) = document.physical_size_dots();
@@ -99,6 +130,7 @@ impl Rasterizer {
                     family,
                     points,
                     bold,
+                    italic,
                     align,
                 } => {
                     let font_px = *points * crate::document::DPI / 72.;
@@ -110,11 +142,7 @@ impl Rasterizer {
                         Some(frame.height() as f32),
                     );
                     buffer.set_wrap(&mut self.fonts, Wrap::WordOrGlyph);
-                    let attrs = Attrs::new().family(Family::Name(family)).weight(if *bold {
-                        Weight::BOLD
-                    } else {
-                        Weight::NORMAL
-                    });
+                    let attrs = self.text_attrs(family, *bold, *italic);
                     let align = match align {
                         Alignment::Left => Align::Left,
                         Alignment::Center => Align::Center,

@@ -22,14 +22,19 @@ impl Menu {
 impl Editor {
     pub(super) fn menu_button(
         &self,
-        label: &'static str,
         menu: Menu,
         theme: Palette,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let button_bounds = Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
         let anchor_bounds = button_bounds.clone();
-        button(label, menu.title(), theme, Flat)
+        let title = menu.title();
+        let trigger = if matches!(menu, Menu::Object(_)) {
+            icon_button(Icon::More, title, title, theme, Flat)
+        } else {
+            button(title, title, theme, Flat)
+        };
+        trigger
             .relative()
             .aria_expanded(matches!(
                 &self.modal,

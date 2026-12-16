@@ -161,6 +161,8 @@ pub enum Content {
         family: String,
         points: f32,
         bold: bool,
+        #[serde(default)]
+        italic: bool,
         align: Alignment,
     },
     Image {
@@ -220,6 +222,7 @@ impl Content {
             family: "Noto Sans".into(),
             points,
             bold: false,
+            italic: false,
             align: Alignment::Left,
         }
     }

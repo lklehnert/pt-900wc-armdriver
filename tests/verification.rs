@@ -258,6 +258,10 @@ fn save_open_atomically_round_trips_document() {
     storage::save_document(&file, &doc).unwrap();
     assert_eq!(storage::open_document(&file).unwrap(), doc);
     doc.manual_length = Some(68.);
+    let Content::Text { italic, .. } = &mut doc.objects[0].content else {
+        panic!("Die Testvorlage beginnt mit einem Textobjekt.");
+    };
+    *italic = true;
     storage::save_document(&file, &doc).unwrap();
     assert_eq!(storage::open_document(&file).unwrap(), doc);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -502,6 +506,31 @@ fn bundled_font_respects_bold_weight() {
         bold.pixels().filter(|pixel| pixel[0] == 0).count()
             > regular.pixels().filter(|pixel| pixel[0] == 0).count()
     );
+}
+
+#[test]
+fn italic_changes_the_raster_at_both_weights_and_defaults_off_for_older_documents() {
+    let mut doc = Template::Ordner.document();
+    let mut legacy = serde_json::to_value(&doc).unwrap();
+    legacy["objects"][0]["content"]["Text"]
+        .as_object_mut()
+        .unwrap()
+        .remove("italic");
+    assert_eq!(serde_json::from_value::<Document>(legacy).unwrap(), doc);
+
+    let mut rasterizer = Rasterizer::default();
+    let mut renders = Vec::new();
+    for (weight, slanted) in [(false, false), (false, true), (true, false), (true, true)] {
+        let Content::Text { bold, italic, .. } = &mut doc.objects[0].content else {
+            panic!("Die Ordnervorlage beginnt mit einem Textobjekt.");
+        };
+        *bold = weight;
+        *italic = slanted;
+        let paper = rasterizer.render(&doc).unwrap().paper;
+        assert!(paper.pixels().any(|pixel| pixel[0] == 0));
+        assert!(renders.iter().all(|other| other != &paper));
+        renders.push(paper);
+    }
 }
 
 fn discovered(address: &str, identity: &str) -> bandwerk::network::FoundPrinter {

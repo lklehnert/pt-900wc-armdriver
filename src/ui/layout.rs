@@ -1,6 +1,8 @@
 use super::*;
 
+mod icons;
 pub(super) mod menu;
+use icons::Icon;
 use menu::Menu;
 
 const ACCENT: u32 = 0x1558b5;
@@ -98,7 +100,15 @@ fn action(
     cx: &Context<Editor>,
     callback: impl Fn(&mut Editor, &mut Window, &mut Context<Editor>) + 'static,
 ) -> Stateful<Div> {
-    button(label, id, theme, kind).on_click(cx.listener(move |editor, _, window, cx| {
+    on_action(button(label, id, theme, kind), cx, callback)
+}
+
+fn on_action(
+    button: Stateful<Div>,
+    cx: &Context<Editor>,
+    callback: impl Fn(&mut Editor, &mut Window, &mut Context<Editor>) + 'static,
+) -> Stateful<Div> {
+    button.on_click(cx.listener(move |editor, _, window, cx| {
         callback(editor, window, cx);
         cx.notify();
     }))
@@ -110,7 +120,10 @@ fn button(
     theme: Palette,
     kind: ButtonStyle,
 ) -> Stateful<Div> {
-    let label = label.into();
+    button_base(id, theme, kind).child(label.into())
+}
+
+fn button_base(id: impl Into<ElementId>, theme: Palette, kind: ButtonStyle) -> Stateful<Div> {
     let active = matches!(kind, Toggle(true));
     let primary = matches!(kind, Primary);
     let indicator = match kind {
@@ -187,7 +200,73 @@ fn button(
                     }
                 }))
         }))
-        .child(label)
+}
+
+fn icon_button(
+    icon: Icon,
+    label: impl Into<SharedString>,
+    id: impl Into<ElementId>,
+    theme: Palette,
+    kind: ButtonStyle,
+) -> Stateful<Div> {
+    let label = label.into();
+    let color = if matches!(kind, Toggle(true)) {
+        theme.accent_text
+    } else {
+        theme.text
+    };
+    with_tooltip(
+        button_base(id, theme, kind)
+            .size(px(32.))
+            .px_0()
+            .aria_label(label.clone())
+            .child(icon.view(color)),
+        label,
+        theme,
+    )
+}
+
+fn icon_action(
+    icon: Icon,
+    label: impl Into<SharedString>,
+    id: impl Into<ElementId>,
+    theme: Palette,
+    kind: ButtonStyle,
+    cx: &Context<Editor>,
+    callback: impl Fn(&mut Editor, &mut Window, &mut Context<Editor>) + 'static,
+) -> Stateful<Div> {
+    on_action(icon_button(icon, label, id, theme, kind), cx, callback)
+}
+
+fn with_tooltip(button: Stateful<Div>, label: SharedString, theme: Palette) -> Stateful<Div> {
+    button.tooltip(move |_, cx| {
+        cx.new(|_| Tooltip {
+            label: label.clone(),
+            theme,
+        })
+        .into()
+    })
+}
+
+struct Tooltip {
+    label: SharedString,
+    theme: Palette,
+}
+
+impl Render for Tooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .bg(rgb(self.theme.paper))
+            .text_color(rgb(self.theme.text))
+            .border_color(rgb(self.theme.line))
+            .border_1()
+            .rounded_sm()
+            .px_2()
+            .py_1()
+            .text_size(px(12.))
+            .shadow_md()
+            .child(self.label.clone())
+    }
 }
 
 struct LayerDrag(u64);
@@ -277,21 +356,34 @@ impl Editor {
             .bg(rgb(theme.paper))
             .border_b_1()
             .border_color(rgb(theme.line))
-            .child(self.menu_button("Datei", Menu::File, theme, cx))
-            .child(self.menu_button("Bearbeiten", Menu::Edit, theme, cx))
-            .child(self.menu_button("Ansicht", Menu::View, theme, cx))
+            .child(self.menu_button(Menu::File, theme, cx))
+            .child(self.menu_button(Menu::Edit, theme, cx))
+            .child(self.menu_button(Menu::View, theme, cx))
             .child(div().flex_1())
             .child(
-                action("Drucken", "print", theme, Primary, cx, Self::print_form)
-                    .aria_keyshortcuts("Control+P"),
+                on_action(
+                    button_base("print", theme, Primary)
+                        .gap_1()
+                        .child(Icon::Print.view(0xffffff))
+                        .child("Drucken"),
+                    cx,
+                    Self::print_form,
+                )
+                .aria_keyshortcuts("Control+P"),
             )
     }
 
     fn tools(&self, theme: Palette, cx: &Context<Self>) -> impl IntoElement {
         let shapes = [
-            ("Rechteck", Shape::Rectangle),
-            ("Ellipse", Shape::Ellipse),
-            ("Linie", Shape::Line),
+            (Icon::Rectangle, "Rechteck", Shape::Rectangle),
+            (Icon::Ellipse, "Ellipse", Shape::Ellipse),
+            (Icon::Line, "Linie", Shape::Line),
+        ];
+        let symbols = [
+            (Icon::Arrow, Symbol::Arrow),
+            (Icon::Warning, Symbol::Warning),
+            (Icon::Check, Symbol::Check),
+            (Icon::Star, Symbol::Star),
         ];
         stack()
             .gap_0()
@@ -304,23 +396,44 @@ impl Editor {
             .border_color(rgb(theme.line))
             .id("tools-scroll")
             .overflow_y_scroll()
-            .child(theme.caption("Einfügen").px_2().pb_2())
-            .child(self.insert_tool("Text", Content::text("Text", 12.), theme, cx))
+            .child(theme.caption("Einfügen").px_1().pb_2())
             .child(
-                action(
-                    "Bild öffnen",
-                    "import-image",
-                    theme,
-                    Flat,
-                    cx,
-                    |e, w, cx| {
-                        e.file_dialog(FileAction::Import, w, cx);
-                    },
-                )
-                .justify_start(),
+                row()
+                    .gap(px(2.))
+                    .id("insert-toolbar")
+                    .role(accesskit::Role::Toolbar)
+                    .aria_label("Einfügen")
+                    .child(self.insert_tool(
+                        Icon::Text,
+                        "Text",
+                        Content::text("Text", 12.),
+                        theme,
+                        cx,
+                    ))
+                    .child(icon_action(
+                        Icon::Image,
+                        "Bild öffnen",
+                        "import-image",
+                        theme,
+                        Flat,
+                        cx,
+                        |e, w, cx| e.file_dialog(FileAction::Import, w, cx),
+                    ))
+                    .child(self.insert_tool(
+                        Icon::Barcode,
+                        "Barcode (Code 128)",
+                        Content::Barcode("ABC-123".into()),
+                        theme,
+                        cx,
+                    ))
+                    .child(self.insert_tool(
+                        Icon::Qr,
+                        "QR-Code",
+                        Content::Qr("Bandwerk".into()),
+                        theme,
+                        cx,
+                    )),
             )
-            .child(self.insert_tool("Barcode", Content::Barcode("ABC-123".into()), theme, cx))
-            .child(self.insert_tool("QR-Code", Content::Qr("Bandwerk".into()), theme, cx))
             .child(
                 stack()
                     .gap_0()
@@ -343,53 +456,69 @@ impl Editor {
                         .aria_label("Formen und Symbole")
                         .aria_expanded(self.show_more_tools)
                         .justify_between()
+                        .px_1()
                         .gap_1()
-                        .child(theme.small(if self.show_more_tools { "▾" } else { "▸" })),
+                        .child(
+                            if self.show_more_tools {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            }
+                            .view(theme.mute),
+                        ),
                     )
                     .when(self.show_more_tools, |tools| {
                         tools
-                            .children(shapes.into_iter().map(|(name, shape)| {
-                                self.insert_tool(
-                                    name,
-                                    Content::Shape {
-                                        shape,
-                                        stroke_mm: 0.3,
-                                        filled: false,
-                                    },
-                                    theme,
-                                    cx,
-                                )
-                                .pl_4()
-                            }))
-                            .children(
-                                [Symbol::Arrow, Symbol::Warning, Symbol::Check, Symbol::Star]
-                                    .into_iter()
-                                    .map(|symbol| {
-                                        self.insert_tool(
-                                            symbol.name(),
-                                            Content::Symbol(symbol),
-                                            theme,
-                                            cx,
-                                        )
-                                        .pl_4()
-                                    }),
-                            )
+                            .child(row().gap(px(2.)).children(shapes.into_iter().map(
+                                |(icon, name, shape)| {
+                                    self.insert_tool(
+                                        icon,
+                                        name,
+                                        Content::Shape {
+                                            shape,
+                                            stroke_mm: 0.3,
+                                            filled: false,
+                                        },
+                                        theme,
+                                        cx,
+                                    )
+                                },
+                            )))
+                            .child(row().gap(px(2.)).children(symbols.into_iter().map(
+                                |(icon, symbol)| {
+                                    self.insert_tool(
+                                        icon,
+                                        symbol.name(),
+                                        Content::Symbol(symbol),
+                                        theme,
+                                        cx,
+                                    )
+                                },
+                            )))
                     }),
             )
     }
 
     fn insert_tool(
         &self,
+        icon: Icon,
         label: &'static str,
         content: Content,
         theme: Palette,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let insertion = content.clone();
-        action(label, label, theme, Flat, cx, move |editor, window, cx| {
-            editor.insert(insertion.clone(), window, cx);
-        })
-        .justify_start()
+        icon_action(
+            icon,
+            label,
+            label,
+            theme,
+            Flat,
+            cx,
+            move |editor, window, cx| {
+                editor.insert(insertion.clone(), window, cx);
+            },
+        )
         .cursor(CursorStyle::OpenHand)
         .aria_description("Klicken zum Einfügen oder auf das Etikett ziehen")
         .on_drag(content, move |_, _, _, cx| {
@@ -680,8 +809,9 @@ impl Editor {
                 row()
                     .justify_between()
                     .child(theme.caption("Etikett"))
-                    .child(action(
-                        "Einrichten",
+                    .child(icon_action(
+                        Icon::Sliders,
+                        "Etikett einrichten",
                         "document-settings",
                         theme,
                         Flat,
@@ -691,7 +821,26 @@ impl Editor {
             )
             .child(theme.small(dimensions))
             .children(self.band_mismatch(theme, cx));
-        let mut layers = stack().gap_0().p_3().child(theme.caption("Ebenen").pb_2());
+        let layer_header = row()
+            .h(px(32.))
+            .gap_0()
+            .child(theme.caption("Ebenen").flex_1())
+            .when_some(self.selected_object(), |header, object| {
+                header
+                    .children((!object.locked).then(|| {
+                        icon_action(
+                            Icon::Edit,
+                            "Eigenschaften",
+                            "selected-properties",
+                            theme,
+                            Flat,
+                            cx,
+                            Self::object_form,
+                        )
+                    }))
+                    .child(self.menu_button(Menu::Object(object.id), theme, cx))
+            });
+        let mut layers = stack().gap_0().px_3().pb_3().pt_1().child(layer_header);
         if doc.objects.is_empty() {
             layers = layers.child(theme.small("Keine Ebenen"));
         }
@@ -706,90 +855,77 @@ impl Editor {
                 (false, true) => Some("Gesperrt"),
                 (false, false) => None,
             };
-            layers = layers.child(
-                row()
-                    .id(("layer", id))
-                    .role(accesskit::Role::Button)
-                    .aria_toggled(if selected {
-                        accesskit::Toggled::True
+            let layer = row()
+                .id(("layer", id))
+                .role(accesskit::Role::Button)
+                .aria_label(name.clone())
+                .aria_toggled(if selected {
+                    accesskit::Toggled::True
+                } else {
+                    accesskit::Toggled::False
+                })
+                .focusable()
+                .tab_stop(true)
+                .h(px(28.))
+                .px_2()
+                .border_l_2()
+                .border_color(if selected {
+                    rgb(theme.accent_text).into()
+                } else {
+                    rgba(0)
+                })
+                .when(selected, |row| row.bg(rgb(theme.selected)))
+                .hover(move |style| {
+                    style.bg(rgb(if selected {
+                        theme.selected
                     } else {
-                        accesskit::Toggled::False
-                    })
-                    .focusable()
-                    .tab_stop(true)
-                    .h(px(28.))
-                    .px_2()
-                    .border_l_2()
-                    .border_color(if selected {
-                        rgb(theme.accent_text).into()
-                    } else {
-                        rgba(0)
-                    })
-                    .when(selected, |row| row.bg(rgb(theme.selected)))
-                    .hover(move |style| {
-                        style.bg(rgb(if selected {
-                            theme.selected
-                        } else {
-                            theme.hover
-                        }))
-                    })
-                    .focus(move |style| style.border_color(rgb(theme.accent_text)))
-                    .cursor(CursorStyle::OpenHand)
-                    .aria_description("Zum Umsortieren ziehen. Rechtsklick öffnet Objektaktionen.")
-                    .child(div().min_w_0().flex_1().truncate().child(name))
-                    .children(state.map(|text| theme.small(text).flex_shrink_0()))
-                    .on_click(cx.listener(move |e, event: &ClickEvent, window, cx| {
-                        e.selected = Some(id);
-                        if event.click_count() == 2 || event.is_keyboard() {
-                            e.object_form(window, cx);
-                        }
-                        cx.notify();
+                        theme.hover
                     }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |e, event: &MouseDownEvent, window, cx| {
-                            e.show_menu(Menu::Object(id), event.position, window, cx);
-                        }),
-                    )
-                    .on_drag(LayerDrag(id), move |_, _, _, cx| {
-                        cx.new(|_| DragLabel {
-                            name: drag_name.clone(),
-                            theme,
-                        })
-                    })
-                    .drag_over::<LayerDrag>(move |style, moved, _, _| {
-                        if moved.0 == id {
-                            style
-                        } else {
-                            style.bg(rgb(theme.selected))
-                        }
-                    })
-                    .on_drop::<LayerDrag>(cx.listener(move |e, moved: &LayerDrag, window, cx| {
-                        e.drop_layer(moved.0, id, window, cx);
-                    })),
-            );
-        }
-        if let Some(object) = self.selected_object() {
-            layers = layers.child(
-                row()
-                    .mt_2()
-                    .justify_between()
-                    .children((!object.locked).then(|| {
-                        action(
-                            "Eigenschaften",
-                            "selected-properties",
-                            theme,
-                            Flat,
-                            cx,
-                            Self::object_form,
-                        )
-                    }))
-                    .child(div().flex_1())
-                    .child(
-                        self.menu_button("…", Menu::Object(object.id), theme, cx)
-                            .aria_label("Aktionen für die ausgewählte Ebene"),
+                })
+                .focus(move |style| style.border_color(rgb(theme.accent_text)))
+                .cursor(CursorStyle::OpenHand)
+                .aria_description(match state {
+                    Some(state) => format!(
+                        "{state}. Zum Umsortieren ziehen. Rechtsklick öffnet Objektaktionen."
                     ),
-            );
+                    None => "Zum Umsortieren ziehen. Rechtsklick öffnet Objektaktionen.".into(),
+                })
+                .child(div().min_w_0().flex_1().truncate().child(name))
+                .children(object.hidden.then(|| Icon::Hidden.view(theme.mute)))
+                .children(object.locked.then(|| Icon::Lock.view(theme.mute)))
+                .on_click(cx.listener(move |e, event: &ClickEvent, window, cx| {
+                    e.selected = Some(id);
+                    if event.click_count() == 2 || event.is_keyboard() {
+                        e.object_form(window, cx);
+                    }
+                    cx.notify();
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |e, event: &MouseDownEvent, window, cx| {
+                        e.show_menu(Menu::Object(id), event.position, window, cx);
+                    }),
+                )
+                .on_drag(LayerDrag(id), move |_, _, _, cx| {
+                    cx.new(|_| DragLabel {
+                        name: drag_name.clone(),
+                        theme,
+                    })
+                })
+                .drag_over::<LayerDrag>(move |style, moved, _, _| {
+                    if moved.0 == id {
+                        style
+                    } else {
+                        style.bg(rgb(theme.selected))
+                    }
+                })
+                .on_drop::<LayerDrag>(cx.listener(move |e, moved: &LayerDrag, window, cx| {
+                    e.drop_layer(moved.0, id, window, cx);
+                }));
+            layers = layers.child(match state {
+                Some(state) => with_tooltip(layer, state.into(), theme),
+                None => layer,
+            });
         }
         stack()
             .gap_0()
@@ -882,18 +1018,25 @@ impl Editor {
                 )
                 .aria_label(format!("{zoom:.0} Prozent. Zoom zurücksetzen")),
             )
-            .child(action(
-                if pending > 0 {
-                    format!("Warteschlange ({pending})")
-                } else {
-                    "Warteschlange".into()
-                },
-                "queue",
-                theme,
-                Flat,
-                cx,
-                |e, w, cx| e.open_modal(Modal::Queue, w, cx),
-            ))
+            .child(
+                icon_action(
+                    Icon::Queue,
+                    if pending > 0 {
+                        format!("Druckwarteschlange ({pending})")
+                    } else {
+                        "Druckwarteschlange".into()
+                    },
+                    "queue",
+                    theme,
+                    Flat,
+                    cx,
+                    |e, w, cx| e.open_modal(Modal::Queue, w, cx),
+                )
+                .h(px(28.))
+                .when(pending > 0, |button| {
+                    button.w_auto().px_2().gap_1().child(pending.to_string())
+                }),
+            )
     }
 
     fn printer_state(&self, theme: Palette) -> (String, u32) {
@@ -987,7 +1130,8 @@ impl Editor {
                             )
                             .children(matches!(modal, Modal::Templates | Modal::Queue).then(
                                 || {
-                                    action(
+                                    icon_action(
+                                        Icon::Close,
                                         "Schließen",
                                         "modal-close",
                                         theme,
@@ -1142,7 +1286,13 @@ impl Editor {
                         .iter()
                         .map(|(name, widget)| field(name, widget).flex_1().min_w_0()),
                 );
-                if let Content::Text { bold, align, .. } = content {
+                if let Content::Text {
+                    bold,
+                    italic,
+                    align,
+                    ..
+                } = content
+                {
                     let [(_, text), (font_label, font), (size_label, size)] = &form.fields[4..]
                     else {
                         unreachable!("Textobjekte haben Text, Schriftfamilie und Schriftgröße");
@@ -1150,72 +1300,88 @@ impl Editor {
                     result = result.child(text.clone()).child(
                         row()
                             .items_end()
-                            .child(field(font_label, font).min_w_0().flex_1())
                             .child(
-                                action("Schriften", "font-list", theme, Flat, cx, |e, _, _| {
-                                    if let Some(Modal::Form(Form {
-                                        kind: FormKind::Object { show_fonts, .. },
-                                        ..
-                                    })) = &mut e.modal
-                                    {
-                                        *show_fonts ^= true;
-                                    }
-                                })
-                                .aria_expanded(*show_fonts),
-                            )
-                            .child(field(size_label, size).w(px(100.))),
-                    );
-                    result = result.child(
-                        row()
-                            .child(action(
-                                "Fett",
-                                "text-bold",
-                                theme,
-                                Toggle(*bold),
-                                cx,
-                                |e, _, _| {
-                                    if let Some(Modal::Form(Form {
-                                        kind:
-                                            FormKind::Object {
-                                                content: Content::Text { bold, .. },
-                                                ..
+                                row()
+                                    .items_end()
+                                    .gap_1()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(field(font_label, font).min_w_0().flex_1())
+                                    .child(
+                                        icon_action(
+                                            Icon::ChevronDown,
+                                            "Schriften",
+                                            "font-list",
+                                            theme,
+                                            Flat,
+                                            cx,
+                                            |e, _, _| {
+                                                if let Some(Modal::Form(Form {
+                                                    kind: FormKind::Object { show_fonts, .. },
+                                                    ..
+                                                })) = &mut e.modal
+                                                {
+                                                    *show_fonts ^= true;
+                                                }
                                             },
-                                        ..
-                                    })) = &mut e.modal
-                                    {
-                                        *bold ^= true;
-                                    }
-                                },
-                            ))
-                            .children(
-                                [
-                                    ("Linksbündig", Alignment::Left),
-                                    ("Zentriert", Alignment::Center),
-                                    ("Rechtsbündig", Alignment::Right),
-                                ]
-                                .into_iter()
-                                .map(|(label, value)| {
-                                    action(
-                                        label,
-                                        label,
+                                        )
+                                        .role(accesskit::Role::DisclosureTriangle)
+                                        .aria_expanded(*show_fonts),
+                                    ),
+                            )
+                            .child(field(size_label, size).w(px(82.)))
+                            .child(
+                                row()
+                                    .gap_0()
+                                    .id("text-formatting")
+                                    .role(accesskit::Role::Toolbar)
+                                    .aria_label("Textformatierung")
+                                    .child(icon_action(
+                                        Icon::Bold,
+                                        "Fett",
+                                        "text-bold",
                                         theme,
-                                        Toggle(*align == value),
+                                        Toggle(*bold),
                                         cx,
-                                        move |e, _, _| {
-                                            if let Some(Modal::Form(Form {
-                                                kind:
-                                                    FormKind::Object {
-                                                        content: Content::Text { align, .. },
-                                                        ..
-                                                    },
-                                                ..
-                                            })) = &mut e.modal
-                                            {
-                                                *align = value;
-                                            }
+                                        |e, _, _| e.update_text_style(|bold, _, _| *bold ^= true),
+                                    ))
+                                    .child(icon_action(
+                                        Icon::Italic,
+                                        "Kursiv",
+                                        "text-italic",
+                                        theme,
+                                        Toggle(*italic),
+                                        cx,
+                                        |e, _, _| {
+                                            e.update_text_style(|_, italic, _| *italic ^= true)
                                         },
-                                    )
-                                }),
+                                    ))
+                                    .child(div().mx_1().w(px(1.)).h(px(18.)).bg(rgb(theme.line)))
+                                    .children(
+                                        [
+                                            (Icon::AlignLeft, "Linksbündig", Alignment::Left),
+                                            (Icon::AlignCenter, "Zentriert", Alignment::Center),
+                                            (Icon::AlignRight, "Rechtsbündig", Alignment::Right),
+                                        ]
+                                        .into_iter()
+                                        .map(
+                                            |(icon, label, value)| {
+                                                icon_action(
+                                                    icon,
+                                                    label,
+                                                    label,
+                                                    theme,
+                                                    Toggle(*align == value),
+                                                    cx,
+                                                    move |e, _, _| {
+                                                        e.update_text_style(|_, _, align| {
+                                                            *align = value
+                                                        })
+                                                    },
+                                                )
+                                            },
+                                        ),
+                                    ),
                             ),
                     );
                     if *show_fonts {
@@ -1572,6 +1738,26 @@ impl Editor {
         (title, result, label)
     }
 
+    fn update_text_style(&mut self, update: impl FnOnce(&mut bool, &mut bool, &mut Alignment)) {
+        if let Some(Modal::Form(Form {
+            kind:
+                FormKind::Object {
+                    content:
+                        Content::Text {
+                            bold,
+                            italic,
+                            align,
+                            ..
+                        },
+                    ..
+                },
+            ..
+        })) = &mut self.modal
+        {
+            update(bold, italic, align);
+        }
+    }
+
     fn templates(&self, theme: Palette, cx: &Context<Self>) -> Div {
         stack()
             .gap_1()
@@ -1791,17 +1977,4 @@ impl Editor {
         cx.stop_propagation();
         cx.notify();
     }
-}
-
-fn property(name: &'static str, value: impl Into<SharedString>, theme: Palette) -> Div {
-    row()
-        .justify_between()
-        .child(theme.small(name).flex_shrink_0())
-        .child(
-            div()
-                .min_w_0()
-                .text_size(px(12.))
-                .truncate()
-                .child(value.into()),
-        )
 }

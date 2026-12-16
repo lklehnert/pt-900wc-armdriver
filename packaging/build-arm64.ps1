@@ -7,6 +7,14 @@ $Root = Split-Path -Parent $PSScriptRoot
 $PreviousFlags = $env:RUSTFLAGS
 Push-Location $Root
 try {
+    $Metadata = cargo metadata --locked --no-deps --format-version 1
+    if ($LASTEXITCODE -ne 0) { throw 'Cargo konnte die Paketversion nicht lesen.' }
+    $Version = ($Metadata | ConvertFrom-Json).packages |
+        Where-Object name -eq 'bandwerk' | Select-Object -ExpandProperty version
+    if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+        throw 'Das MSI benötigt eine Cargo-Version im Format Hauptversion.Nebenversion.Korrekturversion.'
+    }
+
     rustup target add aarch64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw "Das ARM64-Rust-Target konnte nicht installiert werden." }
     $env:RUSTFLAGS = ("$PreviousFlags -C target-feature=+crt-static").Trim()
@@ -15,8 +23,8 @@ try {
 
     $Release = Join-Path $Root 'target/aarch64-pc-windows-msvc/release/bandwerk.exe'
     $Destination = (New-Item -ItemType Directory -Force $Output).FullName
-    $Exe = Join-Path $Destination 'Bandwerk-1.0.1-ARM64.exe'
-    $Msi = Join-Path $Destination 'Bandwerk-1.0.1-ARM64.msi'
+    $Exe = Join-Path $Destination "Bandwerk-$Version-ARM64.exe"
+    $Msi = Join-Path $Destination "Bandwerk-$Version-ARM64.msi"
     Copy-Item $Release $Exe -Force
 
     $Bytes = [IO.File]::ReadAllBytes($Exe)
@@ -28,7 +36,7 @@ try {
     $Candle = if ($WixBin) { Join-Path $WixBin 'candle.exe' } else { 'candle.exe' }
     $Light = if ($WixBin) { Join-Path $WixBin 'light.exe' } else { 'light.exe' }
     $Object = Join-Path $Root 'target/Bandwerk-ARM64.wixobj'
-    & $Candle -nologo -arch arm64 "-dAppExe=$Exe" "-dAssetDir=$Root/assets" -out $Object packaging/Bandwerk.wxs
+    & $Candle -nologo -arch arm64 "-dAppVersion=$Version" "-dAppExe=$Exe" "-dAssetDir=$Root/assets" -out $Object packaging/Bandwerk.wxs
     if ($LASTEXITCODE -ne 0) { throw 'WiX candle konnte die Installerdefinition nicht kompilieren.' }
     & $Light -nologo -out $Msi $Object
     if ($LASTEXITCODE -ne 0) { throw 'WiX light konnte das MSI nicht schreiben.' }

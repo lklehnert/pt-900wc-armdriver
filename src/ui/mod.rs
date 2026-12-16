@@ -1260,7 +1260,7 @@ impl Editor {
             } => fields.extend([
                 ("Text", value.clone()),
                 ("Schriftfamilie", family.clone()),
-                ("Schriftgröße (pt)", format_mm(*points)),
+                ("Größe (pt)", format_mm(*points)),
             ]),
             Content::Barcode(value) | Content::Qr(value) => fields.push(("Inhalt", value.clone())),
             Content::Shape { stroke_mm, .. } => {

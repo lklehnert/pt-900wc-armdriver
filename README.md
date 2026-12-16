@@ -6,12 +6,12 @@ Bandwerk ist ein deutschsprachiger Etiketteneditor für Windows 11 ARM64 und den
 
 Die GPUI-Ansichten wurden unter Linux mit der Inventarvorlage aufgenommen. Der Druckdialog zeigt ein Beispielprofil mit abweichender Bandbreite.
 
-![Etiketteneditor mit Inventarvorlage, Code 128, QR-Code und Ebenenliste](docs/screenshots/editor.png)
+![Etiketteneditor mit Symbolleiste, Inventarvorlage und Ebenenliste](docs/screenshots/editor.png)
 
 <details>
 <summary>Texteigenschaften im Dunkelmodus und Druckdialog</summary>
 
-![Mehrzeilige Textbearbeitung im Dunkelmodus mit Schriftoptionen und Objektmaßen](docs/screenshots/objekteigenschaften.png)
+![Textdialog im Dunkelmodus mit Symbolen für Fett, Kursiv und Ausrichtung](docs/screenshots/objekteigenschaften.png)
 
 ![Druckdialog mit Dokumentbreite, eingelegtem Band, Kopienanzahl und Schnittoptionen](docs/screenshots/druckdialog.png)
 
@@ -19,9 +19,9 @@ Die GPUI-Ansichten wurden unter Linux mit der Inventarvorlage aufgenommen. Der D
 
 ## Installation und erste Schritte
 
-Das aktuelle MSI steht bei erfolgreichen [Windows-ARM64-Builds auf GitHub](https://github.com/lklehnert/pt-900wc-armdriver/actions/workflows/windows-arm64.yml?query=branch%3Amain) unter **Artifacts** zum Download bereit.
+Der aktuelle Installer steht unter **Assets** des [neuesten GitHub-Releases](https://github.com/lklehnert/pt-900wc-armdriver/releases/latest). Entwicklungsbuilds stehen im jeweiligen [Windows-ARM64-Lauf](https://github.com/lklehnert/pt-900wc-armdriver/actions/workflows/windows-arm64.yml) unter **Artifacts**.
 
-1. Installieren Sie `Bandwerk-1.0.1-ARM64.msi` und öffnen Sie **Bandwerk** im Startmenü. Die MSI-Installation gilt für den Rechner. Für einen portablen Start steht `Bandwerk-1.0.1-ARM64.exe` bereit. Die vorliegenden Dateien sind unsigniert.
+1. Installieren Sie `Bandwerk-<Version>-ARM64.msi` und öffnen Sie **Bandwerk** im Startmenü. Die MSI-Installation gilt für den Rechner. Das Build-Skript erzeugt auch eine portable EXE. Die Dateien sind unsigniert.
 2. Verbinden Sie PC und PT‑P900W mit demselben lokalen Netzwerk. Bandwerk wählt einen einzelnen Fund automatisch aus. Bei mehreren Geräten öffnet ein Klick auf den Druckerstatus unten links die Geräteliste. Dort lässt sich der Status auch gezielt abfragen.
 3. Öffnen Sie **Datei → Vorlagen → Testetikett · 24 mm** und legen Sie ein laminiertes 24-mm-TZe-Band ein. Wählen Sie unter **Drucken** eine Kopie und **Vollschnitt je Kopie**. Die **Warteschlange** zeigt den Status des Auftrags. [Vollständiger Abnahmetest](docs/geraetetest.md)
 
@@ -29,10 +29,10 @@ Bandwerk liest die eingelegte TZe-Bandbreite automatisch aus. Ein neues, noch un
 
 ## Editor
 
-- Ziehen Sie Text, Code 128 oder QR aus **Einfügen** auf das Etikett. Weitere Werkzeuge stehen unter **Formen & Symbole**. Ein Klick fügt das Objekt mittig ein. Bilddateien lassen sich aus dem Explorer auf die Arbeitsfläche ziehen. PNG, JPEG, BMP und WebP werden eingebettet.
-- Objekte lassen sich ziehen und am Griff der Auswahl skalieren. Doppelklick öffnet Eigenschaften und Maße. **Enter** fügt im Textfeld einen Zeilenumbruch ein. **Strg+Enter** übernimmt die Änderung. Unter **Schriften** stehen die installierten Schriftfamilien zur Auswahl.
+- Ziehen Sie die Symbole für Text, Code 128 oder QR aus **Einfügen** auf das Etikett. Ein Klick fügt das Objekt mittig ein. Beim Zeigen erscheint der Werkzeugname. Weitere Werkzeuge stehen unter **Formen & Symbole**. Bilddateien lassen sich aus dem Explorer auf die Arbeitsfläche ziehen. PNG, JPEG, BMP und WebP werden eingebettet.
+- Objekte lassen sich ziehen und am Griff der Auswahl skalieren. Doppelklick öffnet Eigenschaften und Maße. Bei Textobjekten öffnet der Pfeil neben der Schriftfamilie die Schriftauswahl. Die Symbole daneben steuern Fettdruck, Kursivschrift und Ausrichtung. **Enter** fügt im Textfeld einen Zeilenumbruch ein. **Strg+Enter** übernimmt die Änderung.
 - Ziehen Sie eine Ebene in der Liste auf eine andere Ebene, um ihre Position zu ändern. Ein Rechtsklick, das Tippen mit zwei Fingern bei aktivierter Windows-Einstellung oder **…** öffnet die Objektaktionen. Unter **Ansicht** finden Sie Raster und Hilfslinien. **Fangen** rastet auf Millimeter und nahe Hilfslinien ein. Alt hebt das Einrasten beim Ziehen vorübergehend auf.
-- **Einrichten** stellt TZe-Bandbreite, Hoch- oder Querformat, Ränder und manuelle oder automatische Länge ein. Die automatische Länge folgt dem letzten sichtbaren Objekt. Die Vorschau kennzeichnet die Druckfläche und warnt bei abgeschnittenen Objekten. Codes müssen samt Ruhezone innerhalb der Druckfläche liegen.
+- Über das Reglersymbol neben **Etikett** stellen Sie TZe-Bandbreite, Hoch- oder Querformat, Ränder und manuelle oder automatische Länge ein. Die automatische Länge folgt dem letzten sichtbaren Objekt. Die Vorschau kennzeichnet die Druckfläche und warnt bei abgeschnittenen Objekten. Codes müssen samt Ruhezone innerhalb der Druckfläche liegen.
 - Auf einem Windows-Präzisionstouchpad schwenken Sie die Arbeitsfläche mit zwei Fingern in beide Richtungen. Zusammenziehen oder Spreizen zoomt am Zeiger. Weitere Zoomwege sind **Strg+Scrollen** und das Menü **Ansicht**. Ein Tipp auf die Zoomanzeige stellt 100 % ein.
 - `.bandwerk` speichert ein editierbares Etikett. `.bandvorlage` speichert einen wiederverwendbaren Entwurf. Der PNG-Export enthält das Schwarzweißraster in Editor-Ausrichtung mit 360 dpi.
 - Tastatur: **Strg+N/O/S** für Neu, Öffnen und Speichern, **Strg+Umschalt+S** für Speichern unter, **Strg+P** für Drucken, **Strg+Z/Y** für Rückgängig und Wiederholen. **Pfeiltasten** verschieben das gewählte Objekt um 0,1 mm, mit **Umschalt** um 1 mm. **Entf** löscht das gewählte Objekt.
@@ -53,6 +53,8 @@ Der Windows-Release-Build erzeugt `target/aarch64-pc-windows-msvc/release/bandwe
 ```powershell
 .\packaging\build-arm64.ps1
 ```
+
+Ein erfolgreicher CI-Lauf auf `main` veröffentlicht das geprüfte MSI einmal pro Paketversion als GitHub-Release. Für eine neue Veröffentlichung aktualisieren Sie die Paketversion in `Cargo.toml` und `Cargo.lock` vor dem Push.
 
 Für Tests des plattformunabhängigen Dokument- und Druckkerns genügt `cargo test --locked` unter Linux. [Technische Dokumentation](docs/technik.md) · [Statischer Abgleich mit dem Brother-Treiber](docs/brother-treiberanalyse.md)
 
