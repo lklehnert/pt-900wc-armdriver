@@ -11,7 +11,7 @@
           <Component Id="Editor" Guid="A712B42D-67F1-4751-B33F-25B508DD69FD" Win64="yes">
             <File Id="BandwerkExe" Source="$(var.AppExe)" KeyPath="yes" Name="Bandwerk.exe">
               <Shortcut Id="BandwerkShortcut" Directory="ProgramMenuFolder" Name="Bandwerk"
-                        Description="Etiketten für den Brother PT-P900W gestalten und drucken"
+                        Description="Etiketten gestalten und mit dem Brother PT-P900W drucken"
                         WorkingDirectory="INSTALLFOLDER" Advertise="yes" />
             </File>
           </Component>
