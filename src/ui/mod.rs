@@ -1,5 +1,6 @@
 mod input;
 mod layout;
+mod viewport;
 
 use std::{
     net::IpAddr,
@@ -22,7 +23,9 @@ use bandwerk::{
 };
 use gpui::{prelude::*, *};
 use input::TextInput;
+use layout::menu::Menu;
 use tokio::sync::mpsc;
+use viewport::{CANVAS_PADDING, CanvasViewport, ZOOM_STEP};
 
 pub fn run() -> Result<()> {
     let platform = gpui_platform_windows::WindowsPlatform::new(false)?;
@@ -55,6 +58,7 @@ pub fn run() -> Result<()> {
                             editor.confirm(Change::Quit, window, cx);
                             false
                         } else {
+                            editor.flush_zoom();
                             true
                         }
                     })
@@ -125,6 +129,7 @@ enum FileAction {
 }
 
 enum Modal {
+    Menu { menu: Menu, origin: Point<Pixels> },
     Form(Form),
     Templates,
     Queue,
@@ -145,6 +150,7 @@ enum FormKind {
     Object {
         id: u64,
         content: Content,
+        show_fonts: bool,
     },
     Printer,
     Print {
@@ -156,10 +162,17 @@ enum FormKind {
 
 struct Drag {
     before: Document,
+    object: u64,
     origin: Point<Pixels>,
     start: Rect,
     resize: bool,
+    inspect_on_release: bool,
+    moved: bool,
     updated_at: Instant,
+}
+
+fn passed_drag_threshold(delta: Point<Pixels>) -> bool {
+    delta.x.abs().max(delta.y.abs()) >= px(4.)
 }
 
 struct Job {
@@ -183,13 +196,17 @@ enum JobPhase {
 
 struct Editor {
     focus: FocusHandle,
+    dialog_focus: FocusHandle,
     document: Document,
     saved: Document,
+    follow_tape: bool,
     path: Option<PathBuf>,
     selected: Option<u64>,
+    show_more_tools: bool,
     undo: Vec<Document>,
     redo: Vec<Document>,
     drag: Option<Drag>,
+    viewport: CanvasViewport,
     rasterizer: Rasterizer,
     families: Vec<String>,
     raster: Option<RasterLabel>,
@@ -224,20 +241,24 @@ impl Editor {
         let document = Document::default();
         let mut editor = Self {
             focus: cx.focus_handle(),
+            dialog_focus: cx.focus_handle(),
             document: document.clone(),
             saved: document,
+            follow_tape: true,
             path: None,
             selected: None,
+            show_more_tools: false,
             undo: Vec::new(),
             redo: Vec::new(),
             drag: None,
+            viewport: CanvasViewport::default(),
             rasterizer,
             families,
             raster: None,
             preview: None,
             issues: Vec::new(),
             settings: Settings::default(),
-            message: "Bereit".into(),
+            message: String::new(),
             error: false,
             modal: None,
             form_error: None,
@@ -261,12 +282,31 @@ impl Editor {
             }
         }
         editor.refresh(window, cx);
+        editor.check_selected();
         editor.discover();
-        cx.spawn(async move |editor, cx| {
+        cx.spawn_in(window, async move |editor, cx| {
             while let Some(event) = events.recv().await {
                 if editor
-                    .update(cx, |editor, cx| {
+                    .update_in(cx, |editor, window, cx| {
                         editor.receive(event);
+                        editor.adopt_tape(window, cx);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn_in(window, async move |editor, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(12))
+                    .await;
+                if editor
+                    .update_in(cx, |editor, _, cx| {
+                        editor.check_selected();
                         cx.notify();
                     })
                     .is_err()
@@ -359,6 +399,7 @@ impl Editor {
     ) {
         self.document = document.clone();
         self.saved = document;
+        self.follow_tape = false;
         self.path = path;
         self.selected = None;
         self.modal = None;
@@ -370,6 +411,7 @@ impl Editor {
 
     fn checkpoint(&mut self, before: Document) {
         if self.document != before {
+            self.follow_tape = false;
             self.undo.push(before);
             self.redo.clear();
             if self.undo.len() > 48 {
@@ -416,6 +458,16 @@ impl Editor {
     }
 
     fn insert(&mut self, content: Content, window: &mut Window, cx: &mut Context<Self>) {
+        self.insert_at(content, None, window, cx);
+    }
+
+    fn insert_at(
+        &mut self,
+        content: Content,
+        position: Option<Point<f32>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let rect = self.document.printable();
         let (w, h): (f32, f32) = match &content {
             Content::Qr(_) => (15., 15.),
@@ -428,15 +480,19 @@ impl Editor {
         };
         let w = w.min(rect.w);
         let h = h.min(rect.h);
+        let center = position.unwrap_or_else(|| point(rect.x + rect.w / 2., rect.y + rect.h / 2.));
         let bounds = Rect {
-            x: rect.x + (rect.w - w) / 2.,
-            y: rect.y + (rect.h - h) / 2.,
+            x: (center.x - w / 2.).clamp(rect.x, (rect.right() - w).max(rect.x)),
+            y: (center.y - h / 2.).clamp(rect.y, (rect.bottom() - h).max(rect.y)),
             w,
             h,
         };
         let mut id = 0;
         match self.edit(window, cx, |document| id = document.insert(bounds, content)) {
-            Ok(()) => self.selected = Some(id),
+            Ok(()) => {
+                self.selected = Some(id);
+                window.focus(&self.focus, cx);
+            }
             Err(error) => self.report_error(error),
         }
         cx.notify();
@@ -465,6 +521,14 @@ impl Editor {
                 }
             }
         });
+    }
+
+    fn drop_layer(&mut self, moved: u64, target: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if moved != target {
+            let _ = self.edit(window, cx, |document| document.move_layer(moved, target));
+            self.selected = Some(moved);
+            window.focus(&self.focus, cx);
+        }
     }
 
     fn align(
@@ -510,16 +574,15 @@ impl Editor {
         cx.stop_propagation();
         window.focus(&self.focus, cx);
         self.selected = Some(id);
-        if event.click_count == 2 && !resize {
-            self.object_form(window, cx);
-            return;
-        }
         if let Some(object) = self.selected_object().filter(|o| !o.locked) {
             self.drag = Some(Drag {
                 before: self.document.clone(),
+                object: id,
                 origin: event.position,
                 start: object.bounds,
                 resize,
+                inspect_on_release: event.click_count == 2 && !resize,
+                moved: false,
                 updated_at: Instant::now(),
             });
         }
@@ -528,7 +591,7 @@ impl Editor {
 
     fn drag(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.pressed_button != Some(MouseButton::Left) {
-            self.end_drag(window, cx);
+            self.end_drag(None, window, cx);
             return;
         }
         let scale = self.scale();
@@ -538,6 +601,10 @@ impl Editor {
             return;
         };
         let delta = event.position - drag.origin;
+        if !drag.moved && !passed_drag_threshold(delta) {
+            return;
+        }
+        drag.moved = true;
         let (dx, dy) = (f32::from(delta.x) / scale, f32::from(delta.y) / scale);
         let adjust = |value: f32, vertical: bool| {
             if !snap {
@@ -573,7 +640,7 @@ impl Editor {
             .document
             .objects
             .iter_mut()
-            .find(|o| Some(o.id) == self.selected)
+            .find(|o| o.id == drag.object)
         {
             if object.bounds == bounds {
                 return;
@@ -588,17 +655,32 @@ impl Editor {
         }
     }
 
-    fn end_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(drag) = self.drag.take() {
-            match self.document.validate() {
-                Ok(()) => self.checkpoint(drag.before),
-                Err(error) => {
-                    self.document = drag.before;
-                    self.report_error(error);
-                }
+    fn end_drag(
+        &mut self,
+        release: Option<Point<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        if !drag.moved {
+            if drag.inspect_on_release
+                && self.selected == Some(drag.object)
+                && release.is_some_and(|position| !passed_drag_threshold(position - drag.origin))
+            {
+                self.object_form(window, cx);
             }
-            self.refresh(window, cx);
+            return;
         }
+        match self.document.validate() {
+            Ok(()) => self.checkpoint(drag.before),
+            Err(error) => {
+                self.document = drag.before;
+                self.report_error(error);
+            }
+        }
+        self.refresh(window, cx);
     }
 }
 
@@ -623,7 +705,6 @@ impl Editor {
     fn discover(&mut self) {
         if !self.discovering && self.send(Command::Discover) {
             self.discovering = true;
-            self.report("Suche nach PT-P900W im lokalen Netzwerk …");
         }
     }
 
@@ -631,6 +712,70 @@ impl Editor {
         let device = self.device(address);
         if self.pending_status != Some(address) && self.send(Command::Check(device)) {
             self.pending_status = Some(address);
+        }
+    }
+
+    fn check_selected(&mut self) {
+        if self.discovering
+            || self.pending_status.is_some()
+            || self
+                .jobs
+                .iter()
+                .any(|job| matches!(job.phase, JobPhase::Queued | JobPhase::Sending))
+        {
+            return;
+        }
+        if let Some(address) = self.settings.selected {
+            self.check(address);
+        }
+    }
+
+    fn selected_status(&self) -> Option<Status> {
+        let address = self.settings.selected?;
+        self.statuses
+            .get(&address)?
+            .as_ref()
+            .ok()
+            .copied()
+            .flatten()
+    }
+
+    fn detected_tape(&self) -> Option<Tape> {
+        self.selected_status()?.detected_tape()
+    }
+
+    fn adopt_tape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.follow_tape
+            && self.path.is_none()
+            && self.modal.is_none()
+            && let Some(tape) = self.detected_tape()
+            && tape != self.document.tape
+        {
+            self.document.tape = tape;
+            self.saved.tape = tape;
+            self.refresh(window, cx);
+        }
+    }
+
+    fn use_detected_tape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tape) = self.detected_tape() else {
+            return;
+        };
+        if let Err(error) = self.edit(window, cx, |document| document.tape = tape) {
+            if self.modal.is_some() {
+                self.form_error = Some(error.to_string());
+            } else {
+                self.report_error(error);
+            }
+            return;
+        }
+        self.form_error = None;
+        if let Some(Modal::Form(form)) = &self.modal
+            && let Some((_, input)) = form.fields.first()
+        {
+            window.focus(&input.focus_handle(cx), cx);
+        } else {
+            window.focus(&self.focus, cx);
         }
     }
 
@@ -677,9 +822,7 @@ impl Editor {
     fn select_discovered(&mut self, printer: &FoundPrinter) {
         self.settings.select_discovered(printer);
         self.save_settings();
-        if printer.status.is_none()
-            && self.device(printer.address).community != network::DEFAULT_COMMUNITY
-        {
+        if printer.status.is_none() {
             self.check(printer.address);
         }
     }
@@ -698,19 +841,19 @@ impl Editor {
                 match result {
                     Ok(found) => {
                         for printer in &found {
-                            self.statuses.insert(printer.address, Ok(printer.status));
+                            if printer.status.is_some()
+                                || !self.statuses.contains_key(&printer.address)
+                            {
+                                self.statuses.insert(printer.address, Ok(printer.status));
+                            }
                         }
                         let previous = self.settings.selected;
                         let changed = self.settings.reconcile_discovery(&found);
-                        self.report(if previous.is_none() && self.settings.selected.is_some() {
-                            "Drucker automatisch gefunden und ausgewählt.".into()
-                        } else if previous.is_some() && self.settings.selected.is_none() {
-                            "Gerät an gespeicherter Adresse hat gewechselt. Wählen Sie den Drucker erneut.".into()
-                        } else if found.is_empty() {
-                            "Kein PT-P900W im lokalen Netzwerk gefunden.".into()
-                        } else {
-                            format!("{} Drucker im Netzwerk gefunden.", found.len())
-                        });
+                        if previous.is_some() && self.settings.selected.is_none() {
+                            self.report("Gerät an gespeicherter Adresse hat gewechselt. Wählen Sie den Drucker erneut.");
+                        } else if self.settings.selected.is_none() && found.is_empty() {
+                            self.report("Kein PT-P900W im Netzwerk gefunden.");
+                        }
                         if changed {
                             self.save_settings();
                         }
@@ -718,11 +861,7 @@ impl Editor {
                             && found
                                 .iter()
                                 .find(|printer| printer.address == address)
-                                .is_none_or(|printer| {
-                                    printer.status.is_none()
-                                        && self.device(address).community
-                                            != network::DEFAULT_COMMUNITY
-                                })
+                                .is_none_or(|printer| printer.status.is_none())
                         {
                             self.check(address);
                         }
@@ -785,7 +924,7 @@ impl Editor {
         let address = self
             .settings
             .selected
-            .context("Wählen Sie unter „Drucker“ ein Druckerprofil.")?;
+            .context("Wählen Sie in der Statusleiste einen Drucker aus.")?;
         ensure!(
             self.document.objects.iter().any(|o| !o.hidden),
             "Das Etikett enthält keine sichtbaren Objekte."
@@ -848,21 +987,26 @@ impl Editor {
 
     fn confirm(&mut self, action: Change, window: &mut Window, cx: &mut Context<Self>) {
         if self.dirty() || (matches!(action, Change::Quit) && self.needs_close_confirmation()) {
-            self.modal = Some(Modal::Confirm(action));
-            self.form_error = None;
-            window.focus(&self.focus, cx);
-            cx.notify();
+            self.open_modal(Modal::Confirm(action), window, cx);
         } else {
             self.change(action, window, cx);
         }
     }
 
     fn change(&mut self, action: Change, window: &mut Window, cx: &mut Context<Self>) {
-        self.modal = None;
+        if self.modal.is_some() {
+            self.close_modal(window, cx);
+        }
         match action {
             Change::New => {
                 self.report("Neues Etikett");
-                self.set_document(Document::default(), None, window, cx);
+                let mut document = Document::default();
+                if let Some(tape) = self.detected_tape() {
+                    document.tape = tape;
+                }
+                self.set_document(document, None, window, cx);
+                self.follow_tape = true;
+                self.check_selected();
             }
             Change::Open => self.file_dialog(FileAction::Open, window, cx),
             Change::OpenTemplate => self.file_dialog(FileAction::OpenTemplate, window, cx),
@@ -871,7 +1015,10 @@ impl Editor {
                 self.set_document(template.document(), None, window, cx);
                 self.saved = Document::default();
             }
-            Change::Quit => window.remove_window(),
+            Change::Quit => {
+                self.flush_zoom();
+                window.remove_window();
+            }
         }
         cx.notify();
     }
@@ -1027,15 +1174,29 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let text_object = matches!(
+            &kind,
+            FormKind::Object {
+                content: Content::Text { .. },
+                ..
+            }
+        );
+        let focus_index = if matches!(&kind, FormKind::Object { .. }) && fields.len() > 4 {
+            4
+        } else {
+            0
+        };
         let fields = fields
             .into_iter()
-            .map(|(name, value)| {
+            .enumerate()
+            .map(|(index, (name, value))| {
                 let dark = self.settings.dark;
-                let entity = cx.new(|cx| TextInput::new(cx, value, dark));
+                let entity =
+                    cx.new(|cx| TextInput::new(cx, name, value, dark, text_object && index == 4));
                 (name, entity)
             })
             .collect::<Vec<_>>();
-        if let Some((_, first)) = fields.first() {
+        if let Some((_, first)) = fields.get(focus_index) {
             window.focus(&first.focus_handle(cx), cx);
         }
         self.form_error = None;
@@ -1043,10 +1204,18 @@ impl Editor {
         cx.notify();
     }
 
+    fn open_modal(&mut self, modal: Modal, window: &mut Window, cx: &mut Context<Self>) {
+        self.modal = Some(modal);
+        self.form_error = None;
+        window.focus(&self.dialog_focus, cx);
+        cx.notify();
+    }
+
     fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.modal = None;
         self.form_error = None;
         window.focus(&self.focus, cx);
+        self.adopt_tape(window, cx);
         cx.notify();
     }
 
@@ -1089,7 +1258,7 @@ impl Editor {
                 points,
                 ..
             } => fields.extend([
-                ("Text", value.replace('\n', "\\n")),
+                ("Text", value.clone()),
                 ("Schriftfamilie", family.clone()),
                 ("Schriftgröße (pt)", format_mm(*points)),
             ]),
@@ -1103,6 +1272,7 @@ impl Editor {
             FormKind::Object {
                 id: object.id,
                 content: object.content,
+                show_fonts: false,
             },
             fields,
             window,
@@ -1138,6 +1308,7 @@ impl Editor {
     }
 
     fn print_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.check_selected();
         self.form(
             FormKind::Print {
                 cut: self.settings.cut,
@@ -1179,8 +1350,9 @@ impl Editor {
                         doc.margin_along = along;
                         doc.margin_across = across;
                     })?;
+                    self.follow_tape = false;
                 }
-                FormKind::Object { id, content } => {
+                FormKind::Object { id, content, .. } => {
                     let bounds = Rect {
                         x: number(&values[0])?,
                         y: number(&values[1])?,
@@ -1195,7 +1367,7 @@ impl Editor {
                             points,
                             ..
                         } => {
-                            *value = values[4].replace("\\n", "\n");
+                            value.clone_from(&values[4]);
                             *family = self.families.iter().find(|f| f.eq_ignore_ascii_case(values[5].trim()))
                                 .cloned().context("Diese Schriftfamilie ist nicht installiert. Wählen Sie eine lokale Schrift oder Noto Sans.")?;
                             *points = number(&values[6])?;

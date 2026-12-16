@@ -2,19 +2,39 @@
 
 Bandwerk ist ein deutschsprachiger Etiketteneditor für Windows 11 ARM64 und den Brother PT‑P900W im lokalen Netzwerk. Die Anwendung rendert mit GPUI und Direct3D 11. Druckdaten gehen aus Rust direkt an TCP-Port 9100, unabhängig vom Windows-Drucksystem. Dokumente, Bilder und Einstellungen werden lokal verarbeitet.
 
+## Screenshots
+
+Die GPUI-Ansichten wurden unter Linux mit der Inventarvorlage aufgenommen. Der Druckdialog zeigt ein Beispielprofil mit abweichender Bandbreite.
+
+![Etiketteneditor mit Inventarvorlage, Code 128, QR-Code und Ebenenliste](docs/screenshots/editor.png)
+
+<details>
+<summary>Texteigenschaften im Dunkelmodus und Druckdialog</summary>
+
+![Mehrzeilige Textbearbeitung im Dunkelmodus mit Schriftoptionen und Objektmaßen](docs/screenshots/objekteigenschaften.png)
+
+![Druckdialog mit Dokumentbreite, eingelegtem Band, Kopienanzahl und Schnittoptionen](docs/screenshots/druckdialog.png)
+
+</details>
+
 ## Installation und erste Schritte
 
+Das aktuelle MSI steht bei erfolgreichen [Windows-ARM64-Builds auf GitHub](https://github.com/lklehnert/pt-900wc-armdriver/actions/workflows/windows-arm64.yml?query=branch%3Amain) unter **Artifacts** zum Download bereit.
+
 1. Installieren Sie `Bandwerk-1.0.1-ARM64.msi` und öffnen Sie **Bandwerk** im Startmenü. Die MSI-Installation gilt für den Rechner. Für einen portablen Start steht `Bandwerk-1.0.1-ARM64.exe` bereit. Die vorliegenden Dateien sind unsigniert.
-2. Verbinden Sie PC und PT‑P900W mit demselben lokalen Netzwerk. Bandwerk sucht beim Start automatisch. Ein einzelner Drucker wird direkt ausgewählt. Bei mehreren Geräten wählen Sie unter **Drucker** den Namen aus der Liste. Mit **Status abfragen** prüfen Sie Gerät, Band und Fehler.
-3. Öffnen Sie **Vorlagen → Testetikett · 24 mm** und legen Sie ein laminiertes 24-mm-TZe-Band ein. Wählen Sie unter **Drucken** eine Kopie und **Vollschnitt je Kopie**. Die **Warteschlange** zeigt den Status des Auftrags. [Vollständiger Abnahmetest](docs/geraetetest.md)
+2. Verbinden Sie PC und PT‑P900W mit demselben lokalen Netzwerk. Bandwerk wählt einen einzelnen Fund automatisch aus. Bei mehreren Geräten öffnet ein Klick auf den Druckerstatus unten links die Geräteliste. Dort lässt sich der Status auch gezielt abfragen.
+3. Öffnen Sie **Datei → Vorlagen → Testetikett · 24 mm** und legen Sie ein laminiertes 24-mm-TZe-Band ein. Wählen Sie unter **Drucken** eine Kopie und **Vollschnitt je Kopie**. Die **Warteschlange** zeigt den Status des Auftrags. [Vollständiger Abnahmetest](docs/geraetetest.md)
+
+Bandwerk liest die eingelegte TZe-Bandbreite automatisch aus. Ein neues, noch unbearbeitetes Etikett übernimmt die erkannte Breite. Bei abweichenden bestehenden Layouts bietet der Editor **Auf … mm umstellen** an. Die Umstellung behält Positionen und Größen der Objekte bei und ist rückgängig zu machen. Prüfen Sie danach die Druckfläche. Bei fehlendem Bandstatus wählen Sie die Breite unter **Einrichten**.
 
 ## Editor
 
-- **Einfügen** bietet Text, Bilder, Rechtecke, Ellipsen, Linien, Symbole, Code 128 und QR. Ziehen Sie Bilddateien direkt auf die Arbeitsfläche. PNG, JPEG, BMP und WebP werden eingebettet.
-- Objekte lassen sich ziehen und am violetten Griff vergrößern. Doppelklick öffnet Maße und Eigenschaften. Texte unterstützen installierte Schriftfamilien, Schriftgrad, Fett und Ausrichtung. Im Textfeld erzeugt `\n` einen Zeilenumbruch.
-- Das Eigenschaftenpanel richtet Objekte an der Druckfläche aus. Die Ebenenliste steuert Reihenfolge, Sichtbarkeit und Sperre. Raster und Hilfslinien sind optional. **Fangen** rastet beim Ziehen auf Millimeter und nahe Hilfslinien ein. Alt hebt das Einrasten beim Ziehen vorübergehend auf.
+- Ziehen Sie Text, Code 128 oder QR aus **Einfügen** auf das Etikett. Weitere Werkzeuge stehen unter **Formen & Symbole**. Ein Klick fügt das Objekt mittig ein. Bilddateien lassen sich aus dem Explorer auf die Arbeitsfläche ziehen. PNG, JPEG, BMP und WebP werden eingebettet.
+- Objekte lassen sich ziehen und am Griff der Auswahl skalieren. Doppelklick öffnet Eigenschaften und Maße. **Enter** fügt im Textfeld einen Zeilenumbruch ein. **Strg+Enter** übernimmt die Änderung. Unter **Schriften** stehen die installierten Schriftfamilien zur Auswahl.
+- Ziehen Sie eine Ebene in der Liste auf eine andere Ebene, um ihre Position zu ändern. Ein Rechtsklick, das Tippen mit zwei Fingern bei aktivierter Windows-Einstellung oder **…** öffnet die Objektaktionen. Unter **Ansicht** finden Sie Raster und Hilfslinien. **Fangen** rastet auf Millimeter und nahe Hilfslinien ein. Alt hebt das Einrasten beim Ziehen vorübergehend auf.
 - **Einrichten** stellt TZe-Bandbreite, Hoch- oder Querformat, Ränder und manuelle oder automatische Länge ein. Die automatische Länge folgt dem letzten sichtbaren Objekt. Die Vorschau kennzeichnet die Druckfläche und warnt bei abgeschnittenen Objekten. Codes müssen samt Ruhezone innerhalb der Druckfläche liegen.
-- `.bandwerk` speichert ein editierbares Etikett. `.bandvorlage` speichert einen wiederverwendbaren Entwurf. Der PNG-Export enthält das Schwarzweißraster in Editor-Ausrichtung mit 360 dpi. Die Zoomanzeige setzt den Zoom auf 100 % zurück.
+- Auf einem Windows-Präzisionstouchpad schwenken Sie die Arbeitsfläche mit zwei Fingern in beide Richtungen. Zusammenziehen oder Spreizen zoomt am Zeiger. Weitere Zoomwege sind **Strg+Scrollen** und das Menü **Ansicht**. Ein Tipp auf die Zoomanzeige stellt 100 % ein.
+- `.bandwerk` speichert ein editierbares Etikett. `.bandvorlage` speichert einen wiederverwendbaren Entwurf. Der PNG-Export enthält das Schwarzweißraster in Editor-Ausrichtung mit 360 dpi.
 - Tastatur: **Strg+N/O/S** für Neu, Öffnen und Speichern, **Strg+Umschalt+S** für Speichern unter, **Strg+P** für Drucken, **Strg+Z/Y** für Rückgängig und Wiederholen. **Pfeiltasten** verschieben das gewählte Objekt um 0,1 mm, mit **Umschalt** um 1 mm. **Entf** löscht das gewählte Objekt.
 
 ## Build unter Windows

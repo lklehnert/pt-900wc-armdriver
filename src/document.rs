@@ -341,6 +341,18 @@ impl Document {
         id
     }
 
+    /// Move an object to the layer currently occupied by the target.
+    pub fn move_layer(&mut self, moved: u64, target: u64) {
+        if let (Some(from), Some(to)) = (
+            self.objects.iter().position(|object| object.id == moved),
+            self.objects.iter().position(|object| object.id == target),
+        ) && from != to
+        {
+            let object = self.objects.remove(from);
+            self.objects.insert(to, object);
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.version == 1,

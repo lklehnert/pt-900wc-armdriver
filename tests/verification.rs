@@ -128,6 +128,50 @@ fn status_model_media_and_errors_are_validated() {
 }
 
 #[test]
+fn tape_detection_uses_media_type_and_rejects_invalid_status() {
+    for tape in Tape::ALL {
+        let frame = status_frame(tape.code(), 0, 0);
+        assert_eq!(Status::parse(&frame).unwrap().detected_tape(), Some(tape));
+    }
+
+    let mut frame = status_frame(12, 0, 0);
+    for media in [0x00, 0x11, 0x13, 0x17, 0xff] {
+        frame[11] = media;
+        assert_eq!(Status::parse(&frame).unwrap().detected_tape(), None);
+    }
+    frame[11] = 1;
+    frame[9] = 0x10;
+    assert_eq!(Status::parse(&frame).unwrap().detected_tape(), None);
+    assert_eq!(
+        Status::parse(&status_frame(0, 0, 0))
+            .unwrap()
+            .detected_tape(),
+        None
+    );
+    assert_eq!(
+        Status::parse(&status_frame(12, 5, 0))
+            .unwrap()
+            .detected_tape(),
+        None
+    );
+}
+
+#[test]
+fn layer_drop_moves_to_the_target_position_in_both_directions() {
+    let mut doc = Template::Inventar.document();
+    let original = doc.objects.clone();
+    let [bottom, middle, top] = original.as_slice() else {
+        panic!("Die Inventarvorlage muss drei Ebenen enthalten");
+    };
+    doc.move_layer(bottom.id, top.id);
+    assert_eq!(doc.objects, [middle.clone(), top.clone(), bottom.clone()]);
+    doc.move_layer(bottom.id, middle.id);
+    assert_eq!(doc.objects, original);
+    doc.move_layer(bottom.id, u64::MAX);
+    assert_eq!(doc.objects, original);
+}
+
+#[test]
 fn templates_rasterize_without_code_errors_and_png_has_density() {
     let mut rasterizer = Rasterizer::default();
     for template in Template::ALL {

@@ -116,6 +116,20 @@ impl Status {
         self.phase == 0 && self.phase_number == 0
     }
 
+    /// Width suitable for an editable Bandwerk label. Specialty media may reuse TZe width codes.
+    pub fn detected_tape(self) -> Option<Tape> {
+        if self.kind != StatusKind::Reply || !self.tze_media() || self.check_errors().is_err() {
+            return None;
+        }
+        Tape::from_code(self.width)
+    }
+
+    fn tze_media(self) -> bool {
+        matches!(self.media_type, 0x01 | 0x03 | 0x04 | 0x14 | 0x15)
+            && self.tape_color < 0xf0
+            && self.ink_color < 0xf0
+    }
+
     pub fn band(self) -> String {
         if self.width == 0 {
             return "Kein Band".into();
@@ -203,10 +217,7 @@ impl Status {
             });
         }
         // Fabric/satin and non-laminated specialty stock require manual handling.
-        if !matches!(self.media_type, 0x01 | 0x03 | 0x04 | 0x14 | 0x15)
-            || (cut != Cut::None && matches!(self.media_type, 0x03 | 0x04 | 0x15))
-            || self.tape_color >= 0xf0
-            || self.ink_color >= 0xf0
+        if !self.tze_media() || (cut != Cut::None && matches!(self.media_type, 0x03 | 0x04 | 0x15))
         {
             return Err(ProtocolError::WrongMedia(self.media_type));
         }

@@ -1,57 +1,66 @@
 use super::*;
 
-const ACCENT: u32 = 0x6844d6;
+pub(super) mod menu;
+use menu::Menu;
+
+const ACCENT: u32 = 0x1558b5;
+const ACCENT_HOVER: u32 = 0x104a9a;
 
 #[derive(Clone, Copy)]
-struct Palette {
+pub(super) struct Palette {
     bg: u32,
     paper: u32,
     canvas: u32,
-    line: u32,
+    pub(super) line: u32,
     text: u32,
     mute: u32,
     hover: u32,
     selected: u32,
-    accent_text: u32,
+    pub(super) accent_text: u32,
     danger: u32,
+    backdrop: u32,
+    pub(super) input: u32,
 }
 
 impl Palette {
-    fn new(dark: bool) -> Self {
+    pub(super) fn new(dark: bool) -> Self {
         if dark {
             Self {
-                bg: 0x21202a,
-                paper: 0x282632,
-                canvas: 0x1b1a24,
-                line: 0x413e50,
-                text: 0xf0edf8,
-                mute: 0xb3acc5,
-                hover: 0x393448,
-                selected: 0x3c315b,
-                accent_text: 0xc3acff,
-                danger: 0xffaaa8,
+                bg: 0x202327,
+                paper: 0x272b30,
+                canvas: 0x1b1e22,
+                line: 0x3e444d,
+                text: 0xeff1f4,
+                mute: 0xaab3bf,
+                hover: 0x343b43,
+                selected: 0x253d58,
+                accent_text: 0x9acaff,
+                danger: 0xffada5,
+                backdrop: 0x0b0e13a3,
+                input: 0x202327,
             }
         } else {
             Self {
-                bg: 0xf6f5fa,
+                bg: 0xf2f4f6,
                 paper: 0xffffff,
-                canvas: 0xebe9f3,
-                line: 0xddd9e8,
-                text: 0x212031,
-                mute: 0x625d74,
-                hover: 0xf0edf8,
-                selected: 0xede6ff,
-                accent_text: 0x5531bc,
-                danger: 0xa92e3f,
+                canvas: 0xe9ecef,
+                line: 0xd7dce2,
+                text: 0x222a34,
+                mute: 0x526071,
+                hover: 0xe9edf2,
+                selected: 0xe5effd,
+                accent_text: ACCENT,
+                danger: 0xa32a24,
+                backdrop: 0x1c263665,
+                input: 0xffffff,
             }
         }
     }
 
     fn caption(self, title: impl Into<SharedString>) -> Div {
         div()
-            .text_size(px(11.))
+            .text_size(px(12.))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(self.mute))
             .child(title.into())
     }
 
@@ -70,40 +79,137 @@ fn stack() -> Div {
     div().flex().flex_col().gap_2()
 }
 
+#[derive(Clone, Copy)]
+enum ButtonStyle {
+    Flat,
+    Primary,
+    Toggle(bool),
+    Radio(bool),
+    Check(bool),
+}
+
+use ButtonStyle::{Check, Flat, Primary, Radio, Toggle};
+
 fn action(
     label: impl Into<SharedString>,
     id: impl Into<ElementId>,
     theme: Palette,
-    primary: bool,
+    kind: ButtonStyle,
     cx: &Context<Editor>,
     callback: impl Fn(&mut Editor, &mut Window, &mut Context<Editor>) + 'static,
 ) -> Stateful<Div> {
+    button(label, id, theme, kind).on_click(cx.listener(move |editor, _, window, cx| {
+        callback(editor, window, cx);
+        cx.notify();
+    }))
+}
+
+fn button(
+    label: impl Into<SharedString>,
+    id: impl Into<ElementId>,
+    theme: Palette,
+    kind: ButtonStyle,
+) -> Stateful<Div> {
     let label = label.into();
+    let active = matches!(kind, Toggle(true));
+    let primary = matches!(kind, Primary);
+    let indicator = match kind {
+        Radio(checked) => Some((checked, true)),
+        Check(checked) => Some((checked, false)),
+        _ => None,
+    };
     div()
         .id(id)
-        .role(accesskit::Role::Button)
+        .role(match kind {
+            Radio(_) => accesskit::Role::RadioButton,
+            Check(_) => accesskit::Role::CheckBox,
+            _ => accesskit::Role::Button,
+        })
+        .when_some(
+            match kind {
+                Toggle(true) | Radio(true) | Check(true) => Some(accesskit::Toggled::True),
+                Toggle(false) | Radio(false) | Check(false) => Some(accesskit::Toggled::False),
+                _ => None,
+            },
+            |button, state| button.aria_toggled(state),
+        )
+        .focusable()
         .tab_stop(true)
         .cursor_pointer()
         .flex()
         .justify_center()
         .items_center()
         .flex_shrink_0()
-        .rounded_md()
+        .rounded_sm()
         .border_1()
-        .px(px(10.))
-        .min_h(px(30.))
+        .border_color(rgba(0))
+        .px(px(8.))
+        .h(px(28.))
         .text_size(px(12.))
         .font_weight(FontWeight::MEDIUM)
-        .border_color(rgb(if primary { ACCENT } else { theme.line }))
-        .bg(rgb(if primary { ACCENT } else { theme.paper }))
-        .text_color(rgb(if primary { 0xffffff } else { theme.text }))
-        .hover(move |style| style.bg(rgb(if primary { 0x5833c4 } else { theme.hover })))
-        .focus(|style| style.border_color(rgb(ACCENT)))
-        .child(label)
-        .on_click(cx.listener(move |editor, _, window, cx| {
-            callback(editor, window, cx);
-            cx.notify();
+        .when(indicator.is_some(), |button| button.justify_start().gap_2())
+        .when(primary, |button| {
+            button.bg(rgb(ACCENT)).text_color(rgb(0xffffff))
+        })
+        .when(active, |button| {
+            button
+                .bg(rgb(theme.selected))
+                .text_color(rgb(theme.accent_text))
+        })
+        .hover(move |style| {
+            style.bg(rgb(if primary {
+                ACCENT_HOVER
+            } else if active {
+                theme.selected
+            } else {
+                theme.hover
+            }))
+        })
+        .focus(move |style| style.border_color(rgb(theme.accent_text)))
+        .children(indicator.map(|(checked, radio)| {
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(14.))
+                .border_1()
+                .border_color(rgb(if checked {
+                    theme.accent_text
+                } else {
+                    theme.mute
+                }))
+                .when_else(radio, |mark| mark.rounded_full(), |mark| mark.rounded_sm())
+                .children(checked.then(|| {
+                    if radio {
+                        div().size(px(6.)).rounded_full().bg(rgb(theme.accent_text))
+                    } else {
+                        div().text_color(rgb(theme.accent_text)).child("✓")
+                    }
+                }))
         }))
+        .child(label)
+}
+
+struct LayerDrag(u64);
+
+struct DragLabel {
+    name: SharedString,
+    theme: Palette,
+}
+
+impl Render for DragLabel {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .bg(rgb(self.theme.paper))
+            .border_1()
+            .border_color(rgb(self.theme.accent_text))
+            .rounded_sm()
+            .px_2()
+            .py_1()
+            .text_size(px(12.))
+            .text_color(rgb(self.theme.text))
+            .child(self.name.clone())
+    }
 }
 
 impl Render for Editor {
@@ -144,353 +250,173 @@ impl Render for Editor {
             .on_mouse_move(cx.listener(Self::drag))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|editor, _, window, cx| editor.end_drag(window, cx)),
+                cx.listener(|editor, event: &MouseUpEvent, window, cx| {
+                    editor.end_drag(Some(event.position), window, cx);
+                }),
             )
             .child(body)
-            .children(
-                self.modal
-                    .as_ref()
-                    .map(|modal| self.modal_view(modal, theme, cx)),
-            )
+            .children(self.modal.as_ref().map(|modal| match modal {
+                Modal::Menu { menu, origin } => {
+                    self.popup(*menu, *origin, theme, cx).into_any_element()
+                }
+                _ => self.modal_view(modal, theme, cx).into_any_element(),
+            }))
     }
 }
 
 impl Editor {
     fn top(&self, theme: Palette, cx: &Context<Self>) -> impl IntoElement {
-        let current = format!("{}{}", self.title(), if self.dirty() { " *" } else { "" });
-        stack()
-            .gap_0()
+        row()
+            .id("editor-toolbar")
+            .role(accesskit::Role::Toolbar)
+            .aria_label("Bearbeiten und drucken")
+            .h(px(42.))
+            .px_3()
+            .gap_1()
+            .flex_shrink_0()
             .bg(rgb(theme.paper))
             .border_b_1()
             .border_color(rgb(theme.line))
+            .child(self.menu_button("Datei", Menu::File, theme, cx))
+            .child(self.menu_button("Bearbeiten", Menu::Edit, theme, cx))
+            .child(self.menu_button("Ansicht", Menu::View, theme, cx))
+            .child(div().flex_1())
             .child(
-                row()
-                    .h(px(63.))
-                    .px_4()
-                    .justify_between()
-                    .child(
-                        row()
-                            .gap_3()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .size(px(34.))
-                                    .rounded_md()
-                                    .bg(rgb(ACCENT))
-                                    .text_color(rgb(0xffffff))
-                                    .flex()
-                                    .justify_center()
-                                    .items_center()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_size(px(19.))
-                                    .child("B"),
-                            )
-                            .child(
-                                stack()
-                                    .gap_0()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_size(px(15.))
-                                            .font_weight(FontWeight::BOLD)
-                                            .child("Bandwerk"),
-                                    )
-                                    .child(theme.small(current).truncate().max_w(px(255.))),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .child(action(
-                                if self.settings.dark { "Hell" } else { "Dunkel" },
-                                "theme",
-                                theme,
-                                false,
-                                cx,
-                                |e, _, _| {
-                                    e.settings.dark ^= true;
-                                    e.save_settings();
-                                },
-                            ))
-                            .child(action(
-                                "Drucker",
-                                "printers",
-                                theme,
-                                false,
-                                cx,
-                                Self::printer_form,
-                            ))
-                            .child(action(
-                                "Drucken",
-                                "print",
-                                theme,
-                                true,
-                                cx,
-                                Self::print_form,
-                            )),
-                    ),
-            )
-            .child(
-                row()
-                    .h(px(47.))
-                    .px_4()
-                    .border_t_1()
-                    .border_color(rgb(theme.line))
-                    .gap_2()
-                    .child(action("Neu", "new", theme, false, cx, |e, w, cx| {
-                        e.confirm(Change::New, w, cx)
-                    }))
-                    .child(action("Öffnen", "open", theme, false, cx, |e, w, cx| {
-                        e.confirm(Change::Open, w, cx)
-                    }))
-                    .child(action("Speichern", "save", theme, false, cx, |e, w, cx| {
-                        e.file_dialog(FileAction::Save, w, cx)
-                    }))
-                    .child(action(
-                        "Speichern unter",
-                        "save-as",
-                        theme,
-                        false,
-                        cx,
-                        |e, w, cx| e.file_dialog(FileAction::SaveAs, w, cx),
-                    ))
-                    .child(action(
-                        "Vorlagen",
-                        "templates",
-                        theme,
-                        false,
-                        cx,
-                        |e, _, _| e.modal = Some(Modal::Templates),
-                    ))
-                    .child(action(
-                        "PNG exportieren",
-                        "export",
-                        theme,
-                        false,
-                        cx,
-                        |e, w, cx| e.file_dialog(FileAction::Export, w, cx),
-                    ))
-                    .child(div().flex_1())
-                    .child(action(
-                        "↶  Rückgängig",
-                        "undo",
-                        theme,
-                        false,
-                        cx,
-                        |e, w, cx| e.history(false, w, cx),
-                    ))
-                    .child(action(
-                        "↷  Wiederholen",
-                        "redo",
-                        theme,
-                        false,
-                        cx,
-                        |e, w, cx| e.history(true, w, cx),
-                    )),
+                action("Drucken", "print", theme, Primary, cx, Self::print_form)
+                    .aria_keyshortcuts("Control+P"),
             )
     }
 
     fn tools(&self, theme: Palette, cx: &Context<Self>) -> impl IntoElement {
-        let items = [
-            ("T", "Text", Content::text("Text", 12.)),
-            (
-                "□",
-                "Rechteck",
-                Content::Shape {
-                    shape: Shape::Rectangle,
-                    stroke_mm: 0.3,
-                    filled: false,
-                },
-            ),
-            (
-                "○",
-                "Ellipse",
-                Content::Shape {
-                    shape: Shape::Ellipse,
-                    stroke_mm: 0.3,
-                    filled: false,
-                },
-            ),
-            (
-                "―",
-                "Linie",
-                Content::Shape {
-                    shape: Shape::Line,
-                    stroke_mm: 0.3,
-                    filled: false,
-                },
-            ),
-            ("▥", "Code 128", Content::Barcode("ABC-123".into())),
-            ("▦", "QR-Code", Content::Qr("Bandwerk".into())),
+        let shapes = [
+            ("Rechteck", Shape::Rectangle),
+            ("Ellipse", Shape::Ellipse),
+            ("Linie", Shape::Line),
         ];
         stack()
-            .gap_4()
+            .gap_0()
             .w(px(156.))
             .flex_shrink_0()
-            .p_3()
+            .px_2()
+            .py_3()
             .bg(rgb(theme.paper))
             .border_r_1()
             .border_color(rgb(theme.line))
             .id("tools-scroll")
             .overflow_y_scroll()
+            .child(theme.caption("Einfügen").px_2().pb_2())
+            .child(self.insert_tool("Text", Content::text("Text", 12.), theme, cx))
+            .child(
+                action(
+                    "Bild öffnen",
+                    "import-image",
+                    theme,
+                    Flat,
+                    cx,
+                    |e, w, cx| {
+                        e.file_dialog(FileAction::Import, w, cx);
+                    },
+                )
+                .justify_start(),
+            )
+            .child(self.insert_tool("Barcode", Content::Barcode("ABC-123".into()), theme, cx))
+            .child(self.insert_tool("QR-Code", Content::Qr("Bandwerk".into()), theme, cx))
             .child(
                 stack()
-                    .gap_1()
-                    .child(theme.caption("EINFÜGEN"))
-                    .children(items.into_iter().map(|(icon, name, content)| {
-                        self.tool(icon, name, theme, cx, move |editor, window, cx| {
-                            editor.insert(content.clone(), window, cx)
-                        })
-                    }))
-                    .child(self.tool("▧", "Bild", theme, cx, |e, w, cx| {
-                        e.file_dialog(FileAction::Import, w, cx)
-                    })),
-            )
-            .child(
-                stack().gap_1().child(theme.caption("SYMBOLE")).children(
-                    [
-                        (Symbol::Arrow, "→"),
-                        (Symbol::Warning, "△"),
-                        (Symbol::Check, "✓"),
-                        (Symbol::Star, "☆"),
-                    ]
-                    .into_iter()
-                    .map(|(symbol, icon)| {
-                        self.tool(icon, symbol.name(), theme, cx, move |e, w, cx| {
-                            e.insert(Content::Symbol(symbol), w, cx)
-                        })
+                    .gap_0()
+                    .mt_2()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(rgb(theme.line))
+                    .child(
+                        action(
+                            "Formen & Symbole",
+                            "more-tools",
+                            theme,
+                            Flat,
+                            cx,
+                            |e, _, _| {
+                                e.show_more_tools ^= true;
+                            },
+                        )
+                        .role(accesskit::Role::DisclosureTriangle)
+                        .aria_label("Formen und Symbole")
+                        .aria_expanded(self.show_more_tools)
+                        .justify_between()
+                        .gap_1()
+                        .child(theme.small(if self.show_more_tools { "▾" } else { "▸" })),
+                    )
+                    .when(self.show_more_tools, |tools| {
+                        tools
+                            .children(shapes.into_iter().map(|(name, shape)| {
+                                self.insert_tool(
+                                    name,
+                                    Content::Shape {
+                                        shape,
+                                        stroke_mm: 0.3,
+                                        filled: false,
+                                    },
+                                    theme,
+                                    cx,
+                                )
+                                .pl_4()
+                            }))
+                            .children(
+                                [Symbol::Arrow, Symbol::Warning, Symbol::Check, Symbol::Star]
+                                    .into_iter()
+                                    .map(|symbol| {
+                                        self.insert_tool(
+                                            symbol.name(),
+                                            Content::Symbol(symbol),
+                                            theme,
+                                            cx,
+                                        )
+                                        .pl_4()
+                                    }),
+                            )
                     }),
-                ),
             )
     }
 
-    fn tool(
+    fn insert_tool(
         &self,
-        icon: &'static str,
-        text: &'static str,
+        label: &'static str,
+        content: Content,
         theme: Palette,
         cx: &Context<Self>,
-        callback: impl Fn(&mut Editor, &mut Window, &mut Context<Editor>) + 'static,
     ) -> Stateful<Div> {
-        div()
-            .id(text)
-            .role(accesskit::Role::Button)
-            .tab_stop(true)
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .gap_2()
-            .h(px(33.))
-            .px_2()
-            .rounded_md()
-            .hover(move |style| style.bg(rgb(theme.hover)))
-            .focus(move |style| style.bg(rgb(theme.selected)))
-            .child(
-                div()
-                    .size(px(23.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_sm()
-                    .bg(rgb(theme.selected))
-                    .text_color(rgb(theme.accent_text))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(icon),
-            )
-            .child(text)
-            .on_click(cx.listener(move |e, _, w, cx| callback(e, w, cx)))
+        let insertion = content.clone();
+        action(label, label, theme, Flat, cx, move |editor, window, cx| {
+            editor.insert(insertion.clone(), window, cx);
+        })
+        .justify_start()
+        .cursor(CursorStyle::OpenHand)
+        .aria_description("Klicken zum Einfügen oder auf das Etikett ziehen")
+        .on_drag(content, move |_, _, _, cx| {
+            cx.new(|_| DragLabel {
+                name: label.into(),
+                theme,
+            })
+        })
     }
 
     fn workspace(&self, theme: Palette, cx: &Context<Self>) -> impl IntoElement {
         let (w, h) = self.document.size_mm();
-        let zoom = (self.settings.zoom * 100.).round();
-        let bar = row()
-            .h(px(44.))
-            .px_3()
-            .flex_shrink_0()
-            .bg(rgb(theme.paper))
-            .border_b_1()
-            .border_color(rgb(theme.line))
-            .child(theme.small(format!("{} × {} mm", format_mm(w), format_mm(h))))
-            .child(div().flex_1())
-            .child(action(
-                if self.settings.grid {
-                    "Raster ✓"
-                } else {
-                    "Raster"
-                },
-                "grid",
-                theme,
-                false,
-                cx,
-                |e, _, _| {
-                    e.settings.grid ^= true;
-                    e.save_settings();
-                },
-            ))
-            .child(action(
-                if self.settings.snap {
-                    "Fangen ✓"
-                } else {
-                    "Fangen"
-                },
-                "snap",
-                theme,
-                false,
-                cx,
-                |e, _, _| {
-                    e.settings.snap ^= true;
-                    e.save_settings();
-                },
-            ))
-            .child(action(
-                "Hilfslinien",
-                "guides",
-                theme,
-                false,
-                cx,
-                |e, w, cx| {
-                    e.form(
-                        FormKind::Guides,
-                        vec![
-                            ("Vertikal · X (mm)", String::new()),
-                            ("Horizontal · Y (mm)", String::new()),
-                        ],
-                        w,
-                        cx,
-                    )
-                },
-            ))
-            .child(action("−", "zoom-out", theme, false, cx, |e, _, _| {
-                e.zoom(1. / 1.25)
-            }))
-            .child(action(
-                format!("{zoom:.0} %"),
-                "zoom-reset",
-                theme,
-                false,
-                cx,
-                |e, _, _| {
-                    e.settings.zoom = 1.;
-                    e.save_settings();
-                },
-            ))
-            .child(action("+", "zoom-in", theme, false, cx, |e, _, _| {
-                e.zoom(1.25)
-            }));
+        let scale = self.scale();
+        let mut viewport = div().id("canvas-scroll").overflow_scroll();
+        viewport.style().allow_concurrent_scroll = Some(true);
         stack()
             .gap_0()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .bg(rgb(theme.canvas))
-            .child(bar)
             .child(
-                div()
-                    .id("canvas-scroll")
+                viewport
                     .flex_1()
                     .min_h_0()
-                    .overflow_scroll()
+                    .track_scroll(&self.viewport.scroll)
+                    .capture_pinch(cx.listener(Self::pinch_canvas))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|e, _, window, cx| {
@@ -510,9 +436,13 @@ impl Editor {
                     .child(
                         div()
                             .flex()
+                            .flex_shrink_0()
+                            .w(px(w * scale + 2. * CANVAS_PADDING))
+                            .h(px(h * scale + 2. * CANVAS_PADDING))
                             .min_w_full()
                             .min_h_full()
-                            .p(px(37.))
+                            .p(px(CANVAS_PADDING))
+                            .on_scroll(cx.listener(Self::scroll_canvas))
                             .justify_center()
                             .items_center()
                             .child(self.canvas(theme, cx)),
@@ -536,13 +466,15 @@ impl Editor {
         let scale = self.scale();
         let (width_mm, height_mm) = self.document.size_mm();
         let (width, height) = (width_mm * scale, height_mm * scale);
+        let paper_bounds = Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
+        let drop_bounds = paper_bounds.clone();
         let mut paper = div()
             .relative()
             .w(px(width))
             .h(px(height))
             .overflow_hidden()
             .bg(rgb(0xffffff))
-            .shadow_md()
+            .shadow_sm()
             .children(self.preview.as_ref().map(|data| {
                 img(data.clone())
                     .absolute()
@@ -552,11 +484,19 @@ impl Editor {
                     .h_full()
                     .object_fit(ObjectFit::Fill)
             }));
+        paper = paper.child(
+            canvas(
+                move |bounds, _, _| paper_bounds.set(Some(bounds)),
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        );
         let printable = self.document.printable();
         paper = paper.child(
             outline(printable, scale)
                 .border_dashed()
-                .border_color(rgba(0x6647b96a)),
+                .border_color(rgba(0x52607195)),
         );
         if self.settings.grid {
             let step = if scale >= 6. { 1 } else { 5 };
@@ -564,12 +504,12 @@ impl Editor {
                 .children(
                     (step..width_mm as usize)
                         .step_by(step)
-                        .map(|mm| guide_line(mm as f32 * scale, true, 0x6647b922)),
+                        .map(|mm| guide_line(mm as f32 * scale, true, 0x52607126)),
                 )
                 .children(
                     (step..height_mm as usize)
                         .step_by(step)
-                        .map(|mm| guide_line(mm as f32 * scale, false, 0x6647b922)),
+                        .map(|mm| guide_line(mm as f32 * scale, false, 0x52607126)),
                 );
         }
         for guide in &self.document.guides {
@@ -577,14 +517,18 @@ impl Editor {
                 Guide::Vertical(v) => (*v, true),
                 Guide::Horizontal(v) => (*v, false),
             };
-            paper = paper.child(guide_line(at * scale, vertical, 0x178ba0bb));
+            paper = paper.child(guide_line(at * scale, vertical, 0x157585c0));
         }
         for object in self.document.objects.iter().filter(|o| !o.hidden) {
             let id = object.id;
             let selected = Some(id) == self.selected;
             let bounds = object.bounds;
             let hit = outline(bounds, scale)
-                .border_color(rgba(if selected { 0x7842eaff } else { 0x7842ea00 }))
+                .border_color(if selected {
+                    rgb(ACCENT).into()
+                } else {
+                    rgba(0)
+                })
                 .cursor(if object.locked {
                     CursorStyle::Arrow
                 } else {
@@ -593,6 +537,13 @@ impl Editor {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |e, event, w, cx| e.start_drag(id, false, event, w, cx)),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |e, event: &MouseDownEvent, w, cx| {
+                        cx.stop_propagation();
+                        e.show_menu(Menu::Object(id), event.position, w, cx);
+                    }),
                 );
             paper = paper.child(hit);
         }
@@ -601,76 +552,99 @@ impl Editor {
             paper = paper.child(
                 div()
                     .absolute()
-                    .left(px((object.bounds.right() * scale - 7.).max(0.)))
-                    .top(px((object.bounds.bottom() * scale - 7.).max(0.)))
-                    .size(px(8.))
-                    .border_1()
-                    .border_color(rgb(0xffffff))
-                    .bg(rgb(ACCENT))
-                    .cursor(CursorStyle::Crosshair)
+                    .left(px((object.bounds.right() * scale - 12.).max(0.)))
+                    .top(px((object.bounds.bottom() * scale - 12.).max(0.)))
+                    .size(px(18.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(CursorStyle::ResizeUpLeftDownRight)
+                    .child(
+                        div()
+                            .size(px(8.))
+                            .border_1()
+                            .border_color(rgb(0xffffff))
+                            .bg(rgb(ACCENT)),
+                    )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |e, event, w, cx| e.start_drag(id, true, event, w, cx)),
                     ),
             );
         }
-        let tick = if scale < 3. { 20 } else { 10 };
         div()
             .relative()
             .w(px(width))
             .h(px(height))
             .flex_shrink_0()
+            .child(ruler(width_mm, scale, true, theme))
+            .child(ruler(height_mm, scale, false, theme))
             .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(px(-24.))
-                    .h(px(18.))
-                    .border_b_1()
-                    .border_color(rgb(theme.line))
-                    .children((0..=width_mm as usize).step_by(tick).map(|value| {
-                        div()
-                            .absolute()
-                            .left(px(value as f32 * scale))
-                            .bottom_0()
-                            .h_full()
-                            .pl_1()
-                            .border_l_1()
-                            .border_color(rgb(theme.line))
-                            .text_size(px(10.))
-                            .text_color(rgb(theme.mute))
-                            .child(value.to_string())
-                    })),
+                paper
+                    .id("label-paper")
+                    .drag_over::<Content>(|style, _, _, _| style.shadow_lg())
+                    .on_drop::<Content>(cx.listener(
+                        move |editor, content: &Content, window, cx| {
+                            if editor.modal.is_none()
+                                && let Some(bounds) = drop_bounds.get()
+                            {
+                                let local = window.mouse_position() - bounds.origin;
+                                editor.insert_at(
+                                    content.clone(),
+                                    Some(point(
+                                        f32::from(local.x) / scale,
+                                        f32::from(local.y) / scale,
+                                    )),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        },
+                    )),
             )
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(px(-25.))
-                    .w(px(19.))
-                    .border_r_1()
-                    .border_color(rgb(theme.line))
-                    .children((0..=height_mm as usize).step_by(tick).map(|value| {
-                        div()
-                            .absolute()
-                            .top(px(value as f32 * scale))
-                            .w_full()
-                            .border_t_1()
-                            .border_color(rgb(theme.line))
-                            .text_size(px(10.))
-                            .text_color(rgb(theme.mute))
-                            .child(value.to_string())
-                    })),
-            )
-            .child(paper)
     }
+}
 
-    fn zoom(&mut self, multiplier: f32) {
-        self.settings.zoom = (self.settings.zoom * multiplier).clamp(0.25, 4.);
-        self.save_settings();
-    }
+fn ruler(length: f32, scale: f32, horizontal: bool, theme: Palette) -> Div {
+    let labels = if scale >= 6. { 10 } else { 20 };
+    let step = if scale >= 6. { 1 } else { 5 };
+    div()
+        .absolute()
+        .border_color(rgb(theme.line))
+        .when_else(
+            horizontal,
+            |r| r.left_0().right_0().top(px(-24.)).h(px(19.)).border_b_1(),
+            |r| r.top_0().bottom_0().left(px(-30.)).w(px(25.)).border_r_1(),
+        )
+        .children((0..=length as usize).step_by(step).map(|mm| {
+            let at = px(mm as f32 * scale);
+            let major = mm % labels == 0;
+            let tick = px(if major { 7. } else { 3. });
+            div()
+                .absolute()
+                .text_size(px(10.))
+                .text_color(rgb(theme.mute))
+                .when_else(
+                    horizontal,
+                    |r| r.left(at).bottom_0().h_full().pl_1(),
+                    |r| r.top(at).right_0().w_full(),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .bg(rgb(if major { theme.mute } else { theme.line }))
+                        .when_else(
+                            horizontal,
+                            |r| r.bottom_0().left_0().h(tick).w(px(1.)),
+                            |r| r.right_0().top_0().w(tick).h(px(1.)),
+                        ),
+                )
+                .children(major.then(|| {
+                    div()
+                        .when(!horizontal, |label| label.absolute().top(px(-7.)))
+                        .child(mm.to_string())
+                }))
+        }))
 }
 
 fn outline(bounds: Rect, scale: f32) -> Div {
@@ -695,237 +669,175 @@ fn guide_line(position: f32, vertical: bool, color: u32) -> Div {
 impl Editor {
     fn inspector(&self, theme: Palette, cx: &Context<Self>) -> impl IntoElement {
         let doc = &self.document;
-        let orientation = if doc.orientation == Orientation::Landscape {
-            "Querformat"
-        } else {
-            "Hochformat"
-        };
+        let dimensions = self.label_dimensions();
         let details = stack()
-            .p_3()
+            .px_3()
+            .py_2()
+            .gap_0()
             .border_b_1()
             .border_color(rgb(theme.line))
             .child(
                 row()
                     .justify_between()
-                    .child(theme.caption("ETIKETT"))
+                    .child(theme.caption("Etikett"))
                     .child(action(
                         "Einrichten",
                         "document-settings",
                         theme,
-                        false,
+                        Flat,
                         cx,
                         Self::document_form,
                     )),
             )
-            .child(property("Bandbreite", doc.tape.label(), theme))
-            .child(property(
-                "Länge",
-                format!(
-                    "{} mm · {}",
-                    format_mm(doc.length()),
-                    if doc.manual_length.is_some() {
-                        "manuell"
-                    } else {
-                        "automatisch"
-                    }
-                ),
-                theme,
-            ))
-            .child(property("Ausrichtung", orientation, theme));
-        let mut properties = stack()
-            .p_3()
-            .border_b_1()
-            .border_color(rgb(theme.line))
-            .child(theme.caption("OBJEKT"));
-        if let Some(object) = self.selected_object() {
-            properties = properties
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .truncate()
-                        .child(object.content.name()),
-                )
-                .child(property(
-                    "Position",
-                    format!(
-                        "{} / {} mm",
-                        format_mm(object.bounds.x),
-                        format_mm(object.bounds.y)
-                    ),
-                    theme,
-                ))
-                .child(property(
-                    "Größe",
-                    format!(
-                        "{} × {} mm",
-                        format_mm(object.bounds.w),
-                        format_mm(object.bounds.h)
-                    ),
-                    theme,
-                ));
-            if object.locked {
-                properties = properties.child(theme.small("Ebene gesperrt."));
-            } else {
-                properties = properties.child(
-                    row()
-                        .child(action(
-                            "Bearbeiten",
-                            "object-settings",
-                            theme,
-                            true,
-                            cx,
-                            Self::object_form,
-                        ))
-                        .child(action(
-                            "Löschen",
-                            "delete-object",
-                            theme,
-                            false,
-                            cx,
-                            Self::delete,
-                        )),
-                );
-                properties = properties
-                    .child(theme.small("An Druckfläche ausrichten"))
-                    .child(
-                        row().gap_1().children(
-                            [
-                                ("Links", "align-l", Some(Alignment::Left), None),
-                                ("Mitte", "align-hc", Some(Alignment::Center), None),
-                                ("Rechts", "align-r", Some(Alignment::Right), None),
-                            ]
-                            .into_iter()
-                            .map(
-                                |(label, id, horizontal, vertical)| {
-                                    action(label, id, theme, false, cx, move |e, w, cx| {
-                                        e.align(horizontal, vertical, w, cx)
-                                    })
-                                },
-                            ),
-                        ),
-                    )
-                    .child(
-                        row().gap_1().children(
-                            [
-                                ("Oben", "align-t", None, Some(Alignment::Left)),
-                                ("Mitte", "align-vc", None, Some(Alignment::Center)),
-                                ("Unten", "align-b", None, Some(Alignment::Right)),
-                            ]
-                            .into_iter()
-                            .map(
-                                |(label, id, horizontal, vertical)| {
-                                    action(label, id, theme, false, cx, move |e, w, cx| {
-                                        e.align(horizontal, vertical, w, cx)
-                                    })
-                                },
-                            ),
-                        ),
-                    );
-            }
-        } else {
-            properties = properties
-                .child(theme.small("Objekt auf dem Etikett oder in der Ebenenliste auswählen."));
-        }
-        let mut layers = stack().p_3().child(theme.caption("EBENEN"));
+            .child(theme.small(dimensions))
+            .children(self.band_mismatch(theme, cx));
+        let mut layers = stack().gap_0().p_3().child(theme.caption("Ebenen").pb_2());
         if doc.objects.is_empty() {
-            layers = layers.child(theme.small("Keine Objekte vorhanden."));
+            layers = layers.child(theme.small("Keine Ebenen"));
         }
         for object in doc.objects.iter().rev() {
+            let name: SharedString = object.content.name().into();
+            let drag_name = name.clone();
             let id = object.id;
             let selected = Some(id) == self.selected;
+            let state = match (object.hidden, object.locked) {
+                (true, true) => Some("Ausgeblendet, gesperrt"),
+                (true, false) => Some("Ausgeblendet"),
+                (false, true) => Some("Gesperrt"),
+                (false, false) => None,
+            };
             layers = layers.child(
-                div()
+                row()
                     .id(("layer", id))
                     .role(accesskit::Role::Button)
+                    .aria_toggled(if selected {
+                        accesskit::Toggled::True
+                    } else {
+                        accesskit::Toggled::False
+                    })
+                    .focusable()
                     .tab_stop(true)
+                    .h(px(28.))
                     .px_2()
-                    .py_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(theme.line))
-                    .bg(rgb(if selected {
-                        theme.selected
+                    .border_l_2()
+                    .border_color(if selected {
+                        rgb(theme.accent_text).into()
                     } else {
-                        theme.paper
-                    }))
-                    .hover(move |style| style.bg(rgb(theme.hover)))
-                    .cursor_pointer()
-                    .child(div().truncate().child(object.content.name()))
-                    .child(theme.small(if object.hidden {
-                        "Ausgeblendet"
-                    } else if object.locked {
-                        "Gesperrt"
-                    } else {
-                        object.content.title()
-                    }))
-                    .on_click(cx.listener(move |e, _, _, cx| {
+                        rgba(0)
+                    })
+                    .when(selected, |row| row.bg(rgb(theme.selected)))
+                    .hover(move |style| {
+                        style.bg(rgb(if selected {
+                            theme.selected
+                        } else {
+                            theme.hover
+                        }))
+                    })
+                    .focus(move |style| style.border_color(rgb(theme.accent_text)))
+                    .cursor(CursorStyle::OpenHand)
+                    .aria_description("Zum Umsortieren ziehen. Rechtsklick öffnet Objektaktionen.")
+                    .child(div().min_w_0().flex_1().truncate().child(name))
+                    .children(state.map(|text| theme.small(text).flex_shrink_0()))
+                    .on_click(cx.listener(move |e, event: &ClickEvent, window, cx| {
                         e.selected = Some(id);
+                        if event.click_count() == 2 || event.is_keyboard() {
+                            e.object_form(window, cx);
+                        }
                         cx.notify();
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |e, event: &MouseDownEvent, window, cx| {
+                            e.show_menu(Menu::Object(id), event.position, window, cx);
+                        }),
+                    )
+                    .on_drag(LayerDrag(id), move |_, _, _, cx| {
+                        cx.new(|_| DragLabel {
+                            name: drag_name.clone(),
+                            theme,
+                        })
+                    })
+                    .drag_over::<LayerDrag>(move |style, moved, _, _| {
+                        if moved.0 == id {
+                            style
+                        } else {
+                            style.bg(rgb(theme.selected))
+                        }
+                    })
+                    .on_drop::<LayerDrag>(cx.listener(move |e, moved: &LayerDrag, window, cx| {
+                        e.drop_layer(moved.0, id, window, cx);
                     })),
             );
-            if selected {
-                layers = layers.child(
-                    row()
-                        .gap_1()
-                        .child(action(
-                            "↑",
-                            "layer-up",
+        }
+        if let Some(object) = self.selected_object() {
+            layers = layers.child(
+                row()
+                    .mt_2()
+                    .justify_between()
+                    .children((!object.locked).then(|| {
+                        action(
+                            "Eigenschaften",
+                            "selected-properties",
                             theme,
-                            false,
+                            Flat,
                             cx,
-                            move |e, w, cx| e.layer(id, LayerAction::Up, w, cx),
-                        ))
-                        .child(action(
-                            "↓",
-                            "layer-down",
-                            theme,
-                            false,
-                            cx,
-                            move |e, w, cx| e.layer(id, LayerAction::Down, w, cx),
-                        ))
-                        .child(action(
-                            if object.hidden {
-                                "Zeigen"
-                            } else {
-                                "Ausblenden"
-                            },
-                            "layer-visible",
-                            theme,
-                            false,
-                            cx,
-                            move |e, w, cx| e.layer(id, LayerAction::Show, w, cx),
-                        ))
-                        .child(action(
-                            if object.locked {
-                                "Entsperren"
-                            } else {
-                                "Sperren"
-                            },
-                            "layer-lock",
-                            theme,
-                            false,
-                            cx,
-                            move |e, w, cx| e.layer(id, LayerAction::Lock, w, cx),
-                        )),
-                );
-            }
+                            Self::object_form,
+                        )
+                    }))
+                    .child(div().flex_1())
+                    .child(
+                        self.menu_button("…", Menu::Object(object.id), theme, cx)
+                            .aria_label("Aktionen für die ausgewählte Ebene"),
+                    ),
+            );
         }
         stack()
             .gap_0()
             .id("inspector-scroll")
             .min_h_0()
-            .w(px(272.))
+            .w(px(222.))
             .flex_shrink_0()
             .overflow_y_scroll()
             .bg(rgb(theme.paper))
             .border_l_1()
             .border_color(rgb(theme.line))
             .child(details)
-            .child(properties)
             .child(layers)
     }
 
+    fn label_dimensions(&self) -> String {
+        let tape = self.document.tape.label().trim_end_matches(" mm");
+        let length = format_mm(self.document.length());
+        let (width, height) = match self.document.orientation {
+            Orientation::Landscape => (length.as_str(), tape),
+            Orientation::Portrait => (tape, length.as_str()),
+        };
+        format!("{width} × {height} mm")
+    }
+
+    fn band_mismatch(&self, theme: Palette, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let tape = self
+            .detected_tape()
+            .filter(|tape| *tape != self.document.tape)?;
+        Some(
+            action(
+                format!("Auf {} umstellen", tape.label()),
+                "use-detected-tape",
+                theme,
+                Flat,
+                cx,
+                Self::use_detected_tape,
+            )
+            .justify_start()
+            .text_color(rgb(theme.accent_text))
+            .aria_description(
+                "Eingelegte Bandbreite übernehmen. Objektmaße und Positionen bleiben erhalten.",
+            ),
+        )
+    }
+
     fn footer(&self, theme: Palette, cx: &Context<Self>) -> impl IntoElement {
+        let zoom = (self.settings.zoom * 100.).round();
         let (state, color) = self.printer_state(theme);
         let pending = self
             .jobs
@@ -935,23 +847,18 @@ impl Editor {
         row()
             .gap_3()
             .px_3()
-            .h(px(38.))
+            .h(px(32.))
             .flex_shrink_0()
             .border_t_1()
             .border_color(rgb(theme.line))
             .bg(rgb(theme.paper))
             .child(
-                row()
+                action(state, "printers", theme, Flat, cx, Self::printer_form)
+                    .max_w(px(315.))
                     .min_w_0()
-                    .max_w(px(280.))
-                    .child(
-                        div()
-                            .size(px(8.))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .bg(rgb(color)),
-                    )
-                    .child(div().truncate().text_size(px(12.)).child(state)),
+                    .truncate()
+                    .text_color(rgb(color))
+                    .aria_description("Drucker und eingelegtes Band verwalten"),
             )
             .child(
                 div()
@@ -960,7 +867,20 @@ impl Editor {
                     .truncate()
                     .text_size(px(12.))
                     .text_color(rgb(if self.error { theme.danger } else { theme.mute }))
-                    .child(self.message.clone()),
+                    .children((!self.message.is_empty()).then(|| self.message.clone())),
+            )
+            .child(
+                action(
+                    format!("{zoom:.0} %"),
+                    "zoom-reset",
+                    theme,
+                    Flat,
+                    cx,
+                    |e, _, cx| {
+                        e.reset_zoom(cx);
+                    },
+                )
+                .aria_label(format!("{zoom:.0} Prozent. Zoom zurücksetzen")),
             )
             .child(action(
                 if pending > 0 {
@@ -970,30 +890,33 @@ impl Editor {
                 },
                 "queue",
                 theme,
-                false,
+                Flat,
                 cx,
-                |e, _, _| e.modal = Some(Modal::Queue),
+                |e, w, cx| e.open_modal(Modal::Queue, w, cx),
             ))
     }
 
     fn printer_state(&self, theme: Palette) -> (String, u32) {
+        if self.discovering {
+            return ("Druckersuche läuft …".into(), theme.accent_text);
+        }
         let Some(address) = self.settings.selected else {
-            if self.discovering {
-                return ("Netzwerksuche läuft …".into(), theme.accent_text);
-            }
-            return ("Kein Drucker ausgewählt".into(), theme.mute);
+            return ("Drucker auswählen".into(), theme.mute);
         };
-        if self.pending_status == Some(address) {
+        if self.pending_status == Some(address) && self.selected_status().is_none() {
             return ("Druckerstatus wird abgefragt …".into(), theme.accent_text);
         }
         match self.statuses.get(&address) {
+            Some(Ok(Some(status))) if status.width == 0 => {
+                ("Drucker · Kein Band eingelegt".into(), theme.danger)
+            }
             Some(Ok(Some(status))) if status.check_errors().is_err() => {
                 ("Drucker meldet Gerätefehler".into(), theme.danger)
             }
             Some(Ok(Some(status))) if !status.ready() => {
                 ("Drucker beschäftigt".into(), theme.accent_text)
             }
-            Some(Ok(Some(status))) => (format!("Verbunden · {}", status.band()), 0x33956a),
+            Some(Ok(Some(status))) => (format!("Drucker · {}", status.band()), theme.text),
             Some(Ok(None)) => (
                 "Verbunden · Bandstatus nicht verfügbar".into(),
                 theme.accent_text,
@@ -1004,19 +927,32 @@ impl Editor {
     }
 
     fn modal_view(&self, modal: &Modal, theme: Palette, cx: &Context<Self>) -> impl IntoElement {
-        let (title, content) = match modal {
-            Modal::Form(form) => self.form_view(form, theme, cx),
-            Modal::Templates => ("Vorlagen", self.templates(theme, cx)),
-            Modal::Queue => ("Druckwarteschlange", self.queue(theme, cx)),
+        let (title, content, submit) = match modal {
+            Modal::Form(form) => {
+                let (title, content, submit) = self.form_view(form, theme, cx);
+                (title, content, Some(submit))
+            }
+            Modal::Templates => ("Vorlagen", self.templates(theme, cx), None),
+            Modal::Queue => ("Druckwarteschlange", self.queue(theme, cx), None),
+            Modal::Menu { .. } => unreachable!("Menüs werden separat gerendert"),
             Modal::Confirm(change) => (
                 "Änderungen verwerfen?",
                 self.confirm_view(*change, theme, cx),
+                None,
             ),
+        };
+        let width = match modal {
+            Modal::Form(Form {
+                kind: FormKind::Print { .. },
+                ..
+            })
+            | Modal::Confirm(_) => 424.,
+            _ => 535.,
         };
         div()
             .absolute()
             .inset_0()
-            .bg(rgba(0x17132380))
+            .bg(rgba(theme.backdrop))
             .flex()
             .items_center()
             .justify_center()
@@ -1024,33 +960,42 @@ impl Editor {
             .child(
                 stack()
                     .gap_0()
-                    .w(px(535.))
+                    .id("editor-dialog")
+                    .role(accesskit::Role::Dialog)
+                    .aria_label(title)
+                    .track_focus(&self.dialog_focus)
+                    .tab_group()
+                    .w(px(width))
                     .max_h(relative(0.9))
                     .min_h_0()
-                    .rounded_xl()
+                    .rounded_sm()
                     .border_1()
                     .border_color(rgb(theme.line))
                     .bg(rgb(theme.paper))
-                    .shadow_lg()
+                    .shadow_md()
                     .child(
                         row()
                             .justify_between()
-                            .border_b_1()
-                            .border_color(rgb(theme.line))
-                            .p_4()
+                            .px_4()
+                            .h(px(44.))
+                            .flex_shrink_0()
                             .child(
                                 div()
-                                    .text_size(px(19.))
-                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .child(title),
                             )
-                            .child(action(
-                                "Schließen",
-                                "modal-close",
-                                theme,
-                                false,
-                                cx,
-                                Self::close_modal,
+                            .children(matches!(modal, Modal::Templates | Modal::Queue).then(
+                                || {
+                                    action(
+                                        "Schließen",
+                                        "modal-close",
+                                        theme,
+                                        Flat,
+                                        cx,
+                                        Self::close_modal,
+                                    )
+                                },
                             )),
                     )
                     .child(
@@ -1064,11 +1009,37 @@ impl Editor {
                                 div().text_color(rgb(theme.danger)).child(error.clone())
                             }))
                             .child(content),
-                    ),
+                    )
+                    .children(submit.map(|label| {
+                        row()
+                            .flex_shrink_0()
+                            .justify_end()
+                            .border_t_1()
+                            .border_color(rgb(theme.line))
+                            .px_4()
+                            .py_2()
+                            .child(action(
+                                "Abbrechen",
+                                "modal-cancel",
+                                theme,
+                                Flat,
+                                cx,
+                                Self::close_modal,
+                            ))
+                            .child(
+                                action(label, "apply", theme, Primary, cx, Self::apply_form)
+                                    .aria_keyshortcuts("Control+Enter"),
+                            )
+                    })),
             )
     }
 
-    fn form_view(&self, form: &Form, theme: Palette, cx: &Context<Self>) -> (&'static str, Div) {
+    fn form_view(
+        &self,
+        form: &Form,
+        theme: Palette,
+        cx: &Context<Self>,
+    ) -> (&'static str, Div, &'static str) {
         let mut result = stack().gap_3();
         let field = |name: &'static str, widget: &Entity<TextInput>| {
             stack()
@@ -1092,7 +1063,7 @@ impl Editor {
                                     width.label(),
                                     width.label(),
                                     theme,
-                                    width == *tape,
+                                    Toggle(width == *tape),
                                     cx,
                                     move |e, _, _| {
                                         if let Some(Modal::Form(Form {
@@ -1116,7 +1087,7 @@ impl Editor {
                                 },
                                 "length-mode",
                                 theme,
-                                *auto,
+                                Toggle(*auto),
                                 cx,
                                 |e, _, _| {
                                     if let Some(Modal::Form(Form {
@@ -1139,7 +1110,7 @@ impl Editor {
                                         label,
                                         label,
                                         theme,
-                                        *orientation == mode,
+                                        Toggle(*orientation == mode),
                                         cx,
                                         move |e, _, _| {
                                             if let Some(Modal::Form(Form {
@@ -1161,25 +1132,48 @@ impl Editor {
                 }
                 "Etikett einrichten"
             }
-            FormKind::Object { content, .. } => {
-                result = result
-                    .child(
-                        row().children(
-                            form.fields[..4]
-                                .iter()
-                                .map(|(name, widget)| field(name, widget).flex_1().min_w_0()),
-                        ),
-                    )
-                    .children(
-                        form.fields[4..]
-                            .iter()
-                            .map(|(name, widget)| field(name, widget)),
-                    );
+            FormKind::Object {
+                content,
+                show_fonts,
+                ..
+            } => {
+                let geometry = row().children(
+                    form.fields[..4]
+                        .iter()
+                        .map(|(name, widget)| field(name, widget).flex_1().min_w_0()),
+                );
                 if let Content::Text { bold, align, .. } = content {
-                    result = result
-                        .child(
-                            row()
-                                .child(action("Fett", "text-bold", theme, *bold, cx, |e, _, _| {
+                    let [(_, text), (font_label, font), (size_label, size)] = &form.fields[4..]
+                    else {
+                        unreachable!("Textobjekte haben Text, Schriftfamilie und Schriftgröße");
+                    };
+                    result = result.child(text.clone()).child(
+                        row()
+                            .items_end()
+                            .child(field(font_label, font).min_w_0().flex_1())
+                            .child(
+                                action("Schriften", "font-list", theme, Flat, cx, |e, _, _| {
+                                    if let Some(Modal::Form(Form {
+                                        kind: FormKind::Object { show_fonts, .. },
+                                        ..
+                                    })) = &mut e.modal
+                                    {
+                                        *show_fonts ^= true;
+                                    }
+                                })
+                                .aria_expanded(*show_fonts),
+                            )
+                            .child(field(size_label, size).w(px(100.))),
+                    );
+                    result = result.child(
+                        row()
+                            .child(action(
+                                "Fett",
+                                "text-bold",
+                                theme,
+                                Toggle(*bold),
+                                cx,
+                                |e, _, _| {
                                     if let Some(Modal::Form(Form {
                                         kind:
                                             FormKind::Object {
@@ -1191,64 +1185,83 @@ impl Editor {
                                     {
                                         *bold ^= true;
                                     }
-                                }))
-                                .children(
-                                    [
-                                        ("Linksbündig", Alignment::Left),
-                                        ("Zentriert", Alignment::Center),
-                                        ("Rechtsbündig", Alignment::Right),
-                                    ]
-                                    .into_iter()
-                                    .map(|(label, value)| {
-                                        action(
-                                            label,
-                                            label,
-                                            theme,
-                                            *align == value,
-                                            cx,
-                                            move |e, _, _| {
-                                                if let Some(Modal::Form(Form {
-                                                    kind:
-                                                        FormKind::Object {
-                                                            content: Content::Text { align, .. },
-                                                            ..
-                                                        },
-                                                    ..
-                                                })) = &mut e.modal
-                                                {
-                                                    *align = value;
-                                                }
-                                            },
-                                        )
-                                    }),
-                                ),
-                        )
-                        .child(theme.small("Für einen Zeilenumbruch im Text \\n eingeben."));
-                    let font_field = form.fields[5].1.clone();
-                    result = result.child(theme.caption("Lokale Schriftfamilien")).child(
-                        div()
-                            .id("fonts-scroll")
-                            .h(px(96.))
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .children(self.families.iter().enumerate().map(|(i, family)| {
-                                let font_field = font_field.clone();
-                                let family = family.clone();
-                                action(
-                                    family.clone(),
-                                    ("font", i),
-                                    theme,
-                                    false,
-                                    cx,
-                                    move |_, window, cx| {
-                                        font_field.update(cx, |input, cx| {
-                                            input.set_value(family.clone(), window, cx)
-                                        });
-                                    },
-                                )
-                            })),
+                                },
+                            ))
+                            .children(
+                                [
+                                    ("Linksbündig", Alignment::Left),
+                                    ("Zentriert", Alignment::Center),
+                                    ("Rechtsbündig", Alignment::Right),
+                                ]
+                                .into_iter()
+                                .map(|(label, value)| {
+                                    action(
+                                        label,
+                                        label,
+                                        theme,
+                                        Toggle(*align == value),
+                                        cx,
+                                        move |e, _, _| {
+                                            if let Some(Modal::Form(Form {
+                                                kind:
+                                                    FormKind::Object {
+                                                        content: Content::Text { align, .. },
+                                                        ..
+                                                    },
+                                                ..
+                                            })) = &mut e.modal
+                                            {
+                                                *align = value;
+                                            }
+                                        },
+                                    )
+                                }),
+                            ),
+                    );
+                    if *show_fonts {
+                        let font = font.clone();
+                        let selected = font.read(cx).value();
+                        result = result.child(
+                            stack()
+                                .id("fonts-scroll")
+                                .gap_0()
+                                .h(px(108.))
+                                .overflow_y_scroll()
+                                .border_1()
+                                .border_color(rgb(theme.line))
+                                .children(self.families.iter().enumerate().map(|(i, family)| {
+                                    let font = font.clone();
+                                    let family = family.clone();
+                                    let active = family.eq_ignore_ascii_case(selected.trim());
+                                    action(
+                                        family.clone(),
+                                        ("font", i),
+                                        theme,
+                                        Toggle(active),
+                                        cx,
+                                        move |e, window, cx| {
+                                            font.update(cx, |input, cx| {
+                                                input.set_value(family.clone(), window, cx);
+                                            });
+                                            window.focus(&font.focus_handle(cx), cx);
+                                            if let Some(Modal::Form(Form {
+                                                kind: FormKind::Object { show_fonts, .. },
+                                                ..
+                                            })) = &mut e.modal
+                                            {
+                                                *show_fonts = false;
+                                            }
+                                        },
+                                    )
+                                    .justify_start()
+                                })),
+                        );
+                    }
+                } else {
+                    result = result.children(
+                        form.fields[4..]
+                            .iter()
+                            .map(|(name, widget)| field(name, widget)),
                     );
                 }
                 if let Content::Shape { filled, shape, .. } = content
@@ -1262,7 +1275,7 @@ impl Editor {
                         },
                         "filled",
                         theme,
-                        *filled,
+                        Toggle(*filled),
                         cx,
                         |e, _, _| {
                             if let Some(Modal::Form(Form {
@@ -1279,13 +1292,18 @@ impl Editor {
                         },
                     ));
                 }
-                content.title()
+                result = result.child(geometry.pt_3().border_t_1().border_color(rgb(theme.line)));
+                if matches!(content, Content::Text { .. }) {
+                    "Text bearbeiten"
+                } else {
+                    content.title()
+                }
             }
             FormKind::Printer => {
                 result = result.child(
                     row()
                         .justify_between()
-                        .child(theme.caption("DRUCKERPROFILE"))
+                        .child(theme.caption("Gespeicherte Drucker"))
                         .child(action(
                             if self.discovering {
                                 "Suche läuft …"
@@ -1294,7 +1312,7 @@ impl Editor {
                             },
                             "discover",
                             theme,
-                            false,
+                            Flat,
                             cx,
                             |e, _, _| e.discover(),
                         )),
@@ -1311,7 +1329,7 @@ impl Editor {
                                     .gap_0()
                                     .min_w_0()
                                     .child(div().truncate().child(name.clone()))
-                                    .child(theme.small(format!("{ip} · TCP 9100"))),
+                                    .child(theme.small(ip.to_string())),
                             )
                             .child(
                                 row()
@@ -1319,7 +1337,7 @@ impl Editor {
                                         if active { "Ausgewählt" } else { "Auswählen" },
                                         format!("use:{ip}"),
                                         theme,
-                                        active,
+                                        Toggle(active),
                                         cx,
                                         move |e, _, _| e.select_printer(ip, name.clone()),
                                     ))
@@ -1327,7 +1345,7 @@ impl Editor {
                                         "Entfernen",
                                         format!("del:{ip}"),
                                         theme,
-                                        false,
+                                        Flat,
                                         cx,
                                         move |e, _, _| {
                                             e.settings.profiles.retain(|p| p.address != ip);
@@ -1340,10 +1358,17 @@ impl Editor {
                             ),
                     );
                 }
-                if !self.found.is_empty() {
+                let unsaved = self.found.iter().filter(|printer| {
+                    !self
+                        .settings
+                        .profiles
+                        .iter()
+                        .any(|profile| profile.address == printer.address)
+                });
+                if unsaved.clone().next().is_some() {
                     result = result
-                        .child(theme.caption("IM NETZWERK GEFUNDEN"))
-                        .children(self.found.iter().map(|printer| {
+                        .child(theme.caption("Weitere Drucker im Netzwerk"))
+                        .children(unsaved.map(|printer| {
                             let printer = printer.clone();
                             let ip = printer.address;
                             let active = Some(ip) == self.settings.selected;
@@ -1364,7 +1389,7 @@ impl Editor {
                                     if active { "Ausgewählt" } else { "Auswählen" },
                                     format!("found:{ip}"),
                                     theme,
-                                    active,
+                                    Flat,
                                     cx,
                                     move |e, window, cx| {
                                         e.select_discovered(&printer);
@@ -1374,7 +1399,7 @@ impl Editor {
                         }));
                 }
                 result = result
-                    .child(theme.caption("PROFIL MANUELL SPEICHERN"))
+                    .child(theme.caption("Drucker manuell hinzufügen"))
                     .children(form.fields.iter().map(|(name, widget)| field(name, widget)));
                 if let Some(ip) = self.settings.selected {
                     result = result.child(
@@ -1385,7 +1410,7 @@ impl Editor {
                                 "Status abfragen",
                                 "check",
                                 theme,
-                                false,
+                                Flat,
                                 cx,
                                 move |e, _, _| e.check(ip),
                             )),
@@ -1405,34 +1430,70 @@ impl Editor {
                 "Drucker verwalten"
             }
             FormKind::Print { cut, manual_media } => {
-                let printer = self
+                let profile = self
                     .settings
                     .profiles
                     .iter()
-                    .find(|p| Some(p.address) == self.settings.selected)
-                    .map_or_else(
-                        || "Kein Drucker ausgewählt".into(),
-                        |p| format!("{} · {}", p.name, p.address),
+                    .find(|p| Some(p.address) == self.settings.selected);
+                let mut summary = stack().gap_1();
+                if let Some(profile) = profile {
+                    summary = summary.child(theme.caption(profile.name.clone()).truncate());
+                } else {
+                    summary = summary.child(
+                        action(
+                            "Drucker auswählen",
+                            "print-select-printer",
+                            theme,
+                            Flat,
+                            cx,
+                            Self::printer_form,
+                        )
+                        .justify_start(),
                     );
-                result = result
-                    .child(property("Drucker", printer, theme))
-                    .child(property("Bandbreite", self.document.tape.label(), theme))
-                    .child(property(
-                        "Etikettenlänge",
-                        format!("{} mm", format_mm(self.document.length())),
-                        theme,
-                    ))
-                    .children(form.fields.iter().map(|(name, widget)| field(name, widget)))
-                    .child(theme.caption("Schnitt"))
-                    .child(
+                }
+                summary = summary.child(theme.small(self.label_dimensions()));
+                if let Some(tape) = self
+                    .detected_tape()
+                    .filter(|tape| *tape != self.document.tape)
+                {
+                    summary = summary.child(
                         row()
-                            .flex_wrap()
+                            .justify_between()
+                            .child(
+                                theme
+                                    .small(format!(
+                                        "{}-mm-Band eingelegt",
+                                        tape.label().trim_end_matches(" mm")
+                                    ))
+                                    .text_color(rgb(theme.danger)),
+                            )
+                            .children(self.band_mismatch(theme, cx)),
+                    );
+                } else if profile.is_some() && self.detected_tape().is_none() {
+                    let (status, color) = self.printer_state(theme);
+                    summary = summary.child(theme.small(status).text_color(rgb(color)));
+                }
+                result = result
+                    .child(summary.pb_2().border_b_1().border_color(rgb(theme.line)))
+                    .children(form.fields.iter().map(|(name, widget)| {
+                        row()
+                            .gap_3()
+                            .child(theme.caption(*name))
+                            .child(div().w(px(72.)).child(widget.clone()))
+                    }))
+                    .child(
+                        stack()
+                            .gap_0()
+                            .id("print-cut")
+                            .role(accesskit::Role::RadioGroup)
+                            .aria_label("Schnitt")
+                            .child(theme.caption("Schnitt").pb_1())
                             .children(Cut::ALL.into_iter().map(|option| {
                                 action(
                                     option.label(),
                                     option.label(),
                                     theme,
-                                    *cut == option,
+                                    Radio(*cut == option),
                                     cx,
                                     move |e, _, _| {
                                         if let Some(Modal::Form(Form {
@@ -1445,24 +1506,38 @@ impl Editor {
                                     },
                                 )
                             })),
+                    )
+                    .children(
+                        (self.settings.selected.is_some() && self.selected_status().is_none())
+                            .then(|| {
+                                stack()
+                                    .gap_0()
+                                    .pt_2()
+                                    .border_t_1()
+                                    .border_color(rgb(theme.line))
+                                    .child(action(
+                                        "Passendes laminiertes TZe-Band eingelegt",
+                                        "manual-media",
+                                        theme,
+                                        Check(*manual_media),
+                                        cx,
+                                        |e, _, _| {
+                                            if let Some(Modal::Form(Form {
+                                                kind: FormKind::Print { manual_media, .. },
+                                                ..
+                                            })) = &mut e.modal
+                                            {
+                                                *manual_media ^= true;
+                                            }
+                                        },
+                                    ))
+                                    .child(
+                                        theme
+                                            .small("Nur ohne Rückmeldung zum Band erforderlich.")
+                                            .pl(px(30.)),
+                                    )
+                            }),
                     );
-                if self.settings.selected.is_none() {
-                    result = result.child(action(
-                        "Drucker auswählen",
-                        "print-select-printer",
-                        theme,
-                        false,
-                        cx,
-                        Self::printer_form,
-                    ));
-                }
-                result = result.child(action(
-                    if *manual_media { "TZe-Band manuell bestätigt ✓" } else { "TZe-Band manuell bestätigen" },
-                    "manual-media", theme, *manual_media, cx, |e, _, _| {
-                        if let Some(Modal::Form(Form { kind: FormKind::Print { manual_media, .. }, .. })) = &mut e.modal {
-                            *manual_media ^= true;
-                        }
-                    })).child(theme.small("Für RAW-Druck bei fehlendem Status. Nur mit passendem laminiertem TZe-Band verwenden."));
                 result = result.children(
                     self.issues
                         .iter()
@@ -1478,7 +1553,7 @@ impl Editor {
                         "Alle Hilfslinien löschen",
                         "clear-guides",
                         theme,
-                        false,
+                        Flat,
                         cx,
                         |e, w, cx| {
                             let _ = e.edit(w, cx, |doc| doc.guides.clear());
@@ -1489,52 +1564,45 @@ impl Editor {
             }
         };
         let label = match &form.kind {
-            FormKind::Print { .. } => "In Warteschlange",
+            FormKind::Print { .. } => "Drucken",
             FormKind::Printer => "Profil speichern",
             FormKind::Guides => "Hinzufügen",
             _ => "Übernehmen",
         };
-        (
-            title,
-            result.child(row().justify_end().child(action(
-                label,
-                "apply",
-                theme,
-                true,
-                cx,
-                Self::apply_form,
-            ))),
-        )
+        (title, result, label)
     }
 
     fn templates(&self, theme: Palette, cx: &Context<Self>) -> Div {
         stack()
-            .gap_2()
+            .gap_1()
             .children(Template::ALL.into_iter().map(|template| {
                 action(
                     template.name(),
                     template.name(),
                     theme,
-                    false,
+                    Flat,
                     cx,
                     move |e, w, cx| e.confirm(Change::Template(template), w, cx),
                 )
+                .justify_start()
             }))
             .child(
                 row()
                     .flex_wrap()
+                    .border_t_1()
+                    .border_color(rgb(theme.line))
+                    .pt_2()
                     .child(action(
                         "Eigene Vorlage öffnen",
                         "template-open",
                         theme,
-                        false,
+                        Flat,
                         cx,
                         |e, window, cx| {
-                            e.close_modal(window, cx);
                             if e.dirty() {
-                                e.modal = Some(Modal::Confirm(Change::OpenTemplate));
-                                cx.notify();
+                                e.open_modal(Modal::Confirm(Change::OpenTemplate), window, cx);
                             } else {
+                                e.close_modal(window, cx);
                                 e.file_dialog(FileAction::OpenTemplate, window, cx);
                             }
                         },
@@ -1543,7 +1611,7 @@ impl Editor {
                         "Als Vorlage speichern",
                         "template-save",
                         theme,
-                        false,
+                        Flat,
                         cx,
                         |e, w, cx| {
                             e.close_modal(w, cx);
@@ -1557,7 +1625,7 @@ impl Editor {
         if self.jobs.is_empty() {
             return stack().child(theme.small("Es gibt noch keine Druckaufträge."));
         }
-        stack().children(self.jobs.iter().map(|job| {
+        stack().gap_0().children(self.jobs.iter().map(|job| {
             let state = match &job.phase {
                 JobPhase::Queued => "Wartet".into(),
                 JobPhase::Sending => {
@@ -1570,13 +1638,12 @@ impl Editor {
                 }
                 JobPhase::Failed(error) => error.clone(),
             };
-            let title = format!("#{} · {} · {}", job.id, job.name, job.printer);
+            let title = format!("{} · {}", job.name, job.printer);
             let id = job.id;
             stack()
                 .gap_1()
-                .p_3()
-                .rounded_md()
-                .border_1()
+                .py_2()
+                .border_b_1()
                 .border_color(rgb(theme.line))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
                 .child(
@@ -1594,7 +1661,7 @@ impl Editor {
                         "Abbrechen",
                         ("cancel", id),
                         theme,
-                        false,
+                        Flat,
                         cx,
                         move |e, _, _| {
                             if let Some(job) = e.jobs.iter_mut().find(|job| job.id == id)
@@ -1626,7 +1693,7 @@ impl Editor {
                     "Zurück",
                     "confirm-back",
                     theme,
-                    false,
+                    Flat,
                     cx,
                     Self::close_modal,
                 ))
@@ -1634,7 +1701,7 @@ impl Editor {
                     "Fortfahren",
                     "confirm-yes",
                     theme,
-                    true,
+                    Primary,
                     cx,
                     move |e, w, cx| e.change(change, w, cx),
                 )),
@@ -1644,11 +1711,17 @@ impl Editor {
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
-        if key == "tab" && !mods.control && !mods.alt {
-            if mods.shift {
+        let menu_arrow =
+            matches!(self.modal, Some(Modal::Menu { .. })) && matches!(key, "up" | "down");
+        if (key == "tab" || menu_arrow) && !mods.control && !mods.alt {
+            let previous = window.focused(cx);
+            if key == "up" || (key == "tab" && mods.shift) {
                 window.focus_prev(cx);
             } else {
                 window.focus_next(cx);
+            }
+            if self.modal.is_some() && !self.dialog_focus.contains_focused(window, cx) {
+                window.focus(previous.as_ref().unwrap_or(&self.dialog_focus), cx);
             }
             cx.stop_propagation();
             return;
@@ -1656,7 +1729,13 @@ impl Editor {
         if self.modal.is_some() {
             if key == "escape" {
                 self.close_modal(window, cx);
-            } else if key == "enter" && matches!(self.modal, Some(Modal::Form(_))) {
+            } else if key == "enter"
+                && let Some(Modal::Form(form)) = &self.modal
+                && form
+                    .fields
+                    .iter()
+                    .any(|(_, input)| input.focus_handle(cx).is_focused(window))
+            {
                 self.apply_form(window, cx);
             }
             return;
@@ -1677,18 +1756,15 @@ impl Editor {
                 "p" => self.print_form(window, cx),
                 "z" => self.history(mods.shift, window, cx),
                 "y" => self.history(true, window, cx),
-                "0" => {
-                    self.settings.zoom = 1.;
-                    self.save_settings();
-                }
-                "+" | "=" => self.zoom(1.25),
-                "-" => self.zoom(1. / 1.25),
+                "0" => self.reset_zoom(cx),
+                "+" | "=" => self.zoom_at(ZOOM_STEP, None, cx),
+                "-" => self.zoom_at(1. / ZOOM_STEP, None, cx),
                 _ => return,
             }
         } else {
             match key {
                 "delete" => self.delete(window, cx),
-                "enter" => self.object_form(window, cx),
+                "enter" if self.focus.is_focused(window) => self.object_form(window, cx),
                 "escape" => self.selected = None,
                 "left" | "right" | "up" | "down" => {
                     let Some(object) = self.selected_object().filter(|o| !o.locked) else {
@@ -1720,6 +1796,12 @@ impl Editor {
 fn property(name: &'static str, value: impl Into<SharedString>, theme: Palette) -> Div {
     row()
         .justify_between()
-        .child(theme.small(name))
-        .child(div().text_size(px(12.)).truncate().child(value.into()))
+        .child(theme.small(name).flex_shrink_0())
+        .child(
+            div()
+                .min_w_0()
+                .text_size(px(12.))
+                .truncate()
+                .child(value.into()),
+        )
 }

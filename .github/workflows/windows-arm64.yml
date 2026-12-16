@@ -1,0 +1,88 @@
+name: Windows ARM64 MSI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    runs-on: windows-11-arm
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1-aarch64-pc-windows-msvc
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Rust und Shader-Compiler einrichten
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sdkBin = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          foreach ($architecture in 'arm64', 'x64', 'x86') {
+              $fxc = Get-ChildItem -Path "$sdkBin\10.*\$architecture\fxc.exe" -File |
+                  Sort-Object { [version]$_.Directory.Parent.Name } -Descending |
+                  Select-Object -First 1
+              if ($fxc) { break }
+          }
+          if (!$fxc) { throw 'fxc.exe fehlt im Windows-SDK.' }
+          "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+
+      - name: WiX 3.14.1 bereitstellen
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'wix314-binaries.zip'
+          $wixBin = Join-Path $env:RUNNER_TEMP 'wix314'
+          $url = 'https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip'
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          $expected = '6ac824e1642d6f7277d0ed7ea09411a508f6116ba6fae0aa5f2c7daa2ff43d31'
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $expected) {
+              throw 'Die SHA-256-Prüfsumme des WiX-Archivs stimmt nicht.'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $wixBin
+          "WIX_BIN=$wixBin" >> $env:GITHUB_ENV
+
+      - name: ARM64-EXE und MSI bauen
+        shell: pwsh
+        run: ./packaging/build-arm64.ps1 -WixBin $env:WIX_BIN
+
+      - name: Tests unter Windows ARM64 ausführen
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo test --locked --release --target aarch64-pc-windows-msvc
+
+      - name: MSI-Inhalt prüfen
+        shell: pwsh
+        run: |
+          $msi = Get-Item -Path 'dist/Bandwerk-*-ARM64.msi'
+          $exe = Get-Item -Path 'dist/Bandwerk-*-ARM64.exe'
+          $destination = Join-Path $env:RUNNER_TEMP 'bandwerk-msi'
+          $log = Join-Path $env:RUNNER_TEMP 'bandwerk-msi.log'
+          $arguments = "/a `"$($msi.FullName)`" /qn TARGETDIR=`"$destination`" /l*v `"$log`""
+          $process = Start-Process msiexec.exe -ArgumentList $arguments -Wait -PassThru
+          if ($process.ExitCode -ne 0) {
+              if (Test-Path $log) { Get-Content $log -Tail 100 }
+              throw "MSI-Entpacken fehlgeschlagen (Exitcode $($process.ExitCode))."
+          }
+          $installedExe = Get-ChildItem -LiteralPath $destination -Filter 'Bandwerk.exe' -File -Recurse
+          if (@($installedExe).Count -ne 1 -or
+              (Get-FileHash $installedExe.FullName).Hash -ne (Get-FileHash $exe.FullName).Hash) {
+              throw 'Die EXE im MSI stimmt nicht mit dem ARM64-Build überein.'
+          }
+
+      - name: MSI zum Download bereitstellen
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/Bandwerk-*-ARM64.msi
+          if-no-files-found: error
+          archive: false
