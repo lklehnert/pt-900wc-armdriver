@@ -53,7 +53,18 @@ jobs:
 
       - name: ARM64-EXE und MSI bauen
         shell: pwsh
-        run: ./packaging/build-arm64.ps1 -WixBin $env:WIX_BIN
+        run: |
+          $buildLog = Join-Path $env:RUNNER_TEMP 'bandwerk-build.log'
+          try {
+              ./packaging/build-arm64.ps1 -WixBin $env:WIX_BIN *>&1 |
+                  Tee-Object -FilePath $buildLog
+          } catch {
+              $details = if (Test-Path $buildLog) { Get-Content -LiteralPath $buildLog -Tail 25 }
+              $message = (@($details) + $_.Exception.Message) -join "`n"
+              $message = $message.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+              Write-Output "::error::$message"
+              throw
+          }
 
       - name: Tests unter Windows ARM64 ausführen
         shell: pwsh
