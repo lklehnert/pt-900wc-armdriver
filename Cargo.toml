@@ -24,12 +24,18 @@ mdns-sd = "0.19"
 if-addrs = "0.15"
 unicode-segmentation = "1"
 
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 accesskit = "0.24"
+smallvec = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui = { version = "=0.3.0", default-features = false }
+gpui_platform_linux = { version = "=0.3.0", default-features = false, features = ["wayland"] }
+
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
 gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
 gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["d3d11"] }
-smallvec = "1"
 
 [profile.dev]
 debug = 0

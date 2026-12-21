@@ -1,7 +1,16 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod ui;
+
+#[cfg(target_os = "linux")]
+fn main() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty()),
+        "Bandwerk benötigt eine aktive Wayland-Sitzung."
+    );
+    ui::run()
+}
 
 #[cfg(windows)]
 fn main() {
@@ -23,7 +32,7 @@ fn main() {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn main() {
-    eprintln!("Bandwerk benötigt Windows 11.");
+    eprintln!("Bandwerk benötigt Windows 11 oder Linux mit Wayland.");
 }

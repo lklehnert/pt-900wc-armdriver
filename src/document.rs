@@ -9,6 +9,8 @@ pub const FEED_DOTS: u32 = 14;
 pub const MAX_IMAGE_BYTES: usize = 6 * 1024 * 1024;
 pub const MAX_EMBEDDED_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_OBJECTS: usize = 100;
+pub const MIN_POINTS: f32 = 2.;
+pub const MAX_POINTS: f32 = 144.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Tape {
@@ -126,6 +128,75 @@ impl Rect {
     pub fn bottom(self) -> f32 {
         self.y + self.h
     }
+
+    pub fn center(self) -> (f32, f32) {
+        (self.x + self.w / 2., self.y + self.h / 2.)
+    }
+
+    pub fn contains(self, x: f32, y: f32) -> bool {
+        (self.x..self.right()).contains(&x) && (self.y..self.bottom()).contains(&y)
+    }
+}
+
+/// Clockwise rotation in editor coordinates, where y increases downwards.
+#[derive(Clone, Copy, Debug)]
+pub struct Rotation {
+    center: (f32, f32),
+    sin: f32,
+    cos: f32,
+}
+
+impl Rotation {
+    pub fn new(center: (f32, f32), degrees: f32) -> Self {
+        // Exact quarter turns keep raster boundaries and automatic lengths stable.
+        let (sin, cos) = match degrees.rem_euclid(360.) {
+            0. => (0., 1.),
+            90. => (1., 0.),
+            180. => (0., -1.),
+            270. => (-1., 0.),
+            angle => angle.to_radians().sin_cos(),
+        };
+        Self { center, sin, cos }
+    }
+
+    pub fn inverse(self) -> Self {
+        Self {
+            sin: -self.sin,
+            ..self
+        }
+    }
+
+    pub fn vector(self, x: f32, y: f32) -> (f32, f32) {
+        (x * self.cos - y * self.sin, x * self.sin + y * self.cos)
+    }
+
+    pub fn point(self, x: f32, y: f32) -> (f32, f32) {
+        let (cx, cy) = self.center;
+        let (dx, dy) = self.vector(x - cx, y - cy);
+        (cx + dx, cy + dy)
+    }
+
+    pub fn corners(self, rect: Rect) -> [(f32, f32); 4] {
+        [
+            self.point(rect.x, rect.y),
+            self.point(rect.right(), rect.y),
+            self.point(rect.right(), rect.bottom()),
+            self.point(rect.x, rect.bottom()),
+        ]
+    }
+
+    pub fn bounds(self, rect: Rect) -> Rect {
+        let (cx, cy) = rect.center();
+        let (cx, cy) = self.point(cx, cy);
+        let w = self.cos.abs() * rect.w + self.sin.abs() * rect.h;
+        let h = self.sin.abs() * rect.w + self.cos.abs() * rect.h;
+        Rect {
+            x: cx - w / 2.,
+            y: cy - h / 2.,
+            w,
+            h,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -154,6 +225,18 @@ impl Symbol {
     }
 }
 
+/// Older files used the object rectangle as a wrapping and clipping area.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum TextLayout {
+    #[default]
+    Frame,
+    Natural,
+    /// Retain the line breaks of a previously wrapped label as the font scales.
+    Wrapped {
+        width_em: f32,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Content {
     Text {
@@ -164,6 +247,8 @@ pub enum Content {
         #[serde(default)]
         italic: bool,
         align: Alignment,
+        #[serde(default)]
+        layout: TextLayout,
     },
     Image {
         name: String,
@@ -224,6 +309,7 @@ impl Content {
             bold: false,
             italic: false,
             align: Alignment::Left,
+            layout: TextLayout::Frame,
         }
     }
 }
@@ -232,11 +318,50 @@ impl Content {
 pub struct Object {
     pub id: u64,
     pub bounds: Rect,
+    /// Clockwise degrees about the center of the unrotated bounds.
+    #[serde(default)]
+    pub rotation: f32,
     pub content: Content,
     #[serde(default)]
     pub hidden: bool,
     #[serde(default)]
     pub locked: bool,
+}
+
+impl Object {
+    pub fn transform(&self) -> Rotation {
+        Rotation::new(self.bounds.center(), self.rotation)
+    }
+
+    pub fn rotated_bounds(&self) -> Rect {
+        if self.rotation == 0. {
+            self.bounds
+        } else {
+            self.transform().bounds(self.bounds)
+        }
+    }
+
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        self.hit_test(x, y, 0.)
+    }
+
+    pub fn hit_test(&self, x: f32, y: f32, tolerance: f32) -> bool {
+        let (x, y) = self.transform().inverse().point(x, y);
+        let b = self.bounds;
+        if let Content::Shape {
+            shape: Shape::Rectangle,
+            stroke_mm,
+            ..
+        } = self.content
+        {
+            let edge = (x - b.x)
+                .min(b.right() - x)
+                .min(y - b.y)
+                .min(b.bottom() - y);
+            return edge >= -tolerance && edge <= stroke_mm + tolerance;
+        }
+        b.contains(x, y)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -274,6 +399,13 @@ impl Default for Document {
 }
 
 impl Document {
+    pub fn object_at(&self, x: f32, y: f32, tolerance: f32) -> Option<&Object> {
+        self.objects
+            .iter()
+            .rev()
+            .find(|o| !o.hidden && o.hit_test(x, y, tolerance))
+    }
+
     pub fn length(&self) -> f32 {
         self.manual_length.unwrap_or_else(|| {
             let end = self
@@ -281,8 +413,8 @@ impl Document {
                 .iter()
                 .filter(|o| !o.hidden)
                 .map(|object| match self.orientation {
-                    Orientation::Landscape => object.bounds.right(),
-                    Orientation::Portrait => object.bounds.bottom(),
+                    Orientation::Landscape => object.rotated_bounds().right(),
+                    Orientation::Portrait => object.rotated_bounds().bottom(),
                 })
                 .fold(0., f32::max);
             (end + self.margin_along).ceil().max(MIN_LENGTH)
@@ -337,6 +469,7 @@ impl Document {
         self.objects.push(Object {
             id,
             bounds,
+            rotation: 0.,
             content,
             hidden: false,
             locked: false,
@@ -390,6 +523,7 @@ impl Document {
                 "Doppelte oder ungültige Objekt-ID."
             );
             let Rect { x, y, w, h } = object.bounds;
+            ensure!(object.rotation.is_finite(), "Ungültiger Drehwinkel.");
             ensure!(
                 [x, y].into_iter().all(|v| (-1000. ..=1000.).contains(&v))
                     && [w, h].into_iter().all(|v| (0.2..=1000.).contains(&v)),
@@ -400,9 +534,13 @@ impl Document {
                     value,
                     family,
                     points,
+                    layout,
                     ..
                 } => ensure!(
-                    value.len() <= 8192 && family.len() <= 180 && (2. ..=144.).contains(points),
+                    value.len() <= 8192
+                        && family.len() <= 180
+                        && (MIN_POINTS..=MAX_POINTS).contains(points)
+                        && !matches!(layout, TextLayout::Wrapped { width_em } if !(0.001..=1500.).contains(width_em)),
                     "Ungültiger Text oder Schriftgrad."
                 ),
                 Content::Image { name, png } => {
@@ -446,7 +584,7 @@ impl Document {
         self.objects
             .iter()
             .filter(|o| {
-                let b = o.bounds;
+                let b = o.rotated_bounds();
                 !o.hidden
                     && (b.x < area.x - tolerance
                         || b.y < area.y - tolerance

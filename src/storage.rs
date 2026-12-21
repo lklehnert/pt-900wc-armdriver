@@ -130,6 +130,21 @@ impl Settings {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub fn settings_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|home| home.join(".config"))
+        })?;
+    Some(base.join("bandwerk").join("settings.json"))
+}
+
+#[cfg(not(target_os = "linux"))]
 pub fn settings_path() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
         .map(|base| PathBuf::from(base).join("Bandwerk").join("settings.json"))
@@ -167,7 +182,7 @@ pub fn load_settings() -> Result<Settings> {
 }
 
 pub fn save_settings(settings: &Settings) -> Result<()> {
-    let path = settings_path().context("Windows-Benutzerprofil ist nicht verfügbar.")?;
+    let path = settings_path().context("Benutzerprofil ist nicht verfügbar.")?;
     fs::create_dir_all(path.parent().unwrap())?;
     write_atomic(&path, &serde_json::to_vec_pretty(settings)?)
 }

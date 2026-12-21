@@ -322,7 +322,7 @@ impl Render for Editor {
             .overflow_hidden()
             .bg(rgb(theme.bg))
             .text_color(rgb(theme.text))
-            .font_family("Segoe UI")
+            .when(cfg!(windows), |root| root.font_family("Segoe UI"))
             .text_size(px(13.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
@@ -360,6 +360,37 @@ impl Editor {
             .child(self.menu_button(Menu::Edit, theme, cx))
             .child(self.menu_button(Menu::View, theme, cx))
             .child(div().flex_1())
+            .when_some(
+                self.selected_object().filter(|o| !o.locked),
+                |bar, object| {
+                    bar.when_some(
+                        match &object.content {
+                            Content::Text { points, .. } => Some(*points),
+                            _ => None,
+                        },
+                        |bar, points| {
+                            bar.child(theme.small(format!("{} pt", format_mm(points))).mr_2())
+                        },
+                    )
+                    .child(with_tooltip(
+                        action("↶ 90°", "rotate-left", theme, Flat, cx, |e, w, cx| {
+                            e.rotate_selected(-90., w, cx)
+                        })
+                        .aria_label("90° nach links drehen"),
+                        "90° nach links drehen (Umschalt+R)".into(),
+                        theme,
+                    ))
+                    .child(theme.small(format!("{}°", format_mm(object.rotation))))
+                    .child(with_tooltip(
+                        action("90° ↷", "rotate-right", theme, Flat, cx, |e, w, cx| {
+                            e.rotate_selected(90., w, cx)
+                        })
+                        .aria_label("90° nach rechts drehen"),
+                        "90° nach rechts drehen (R)".into(),
+                        theme,
+                    ))
+                },
+            )
             .child(
                 on_action(
                     button_base("print", theme, Primary)
@@ -530,7 +561,12 @@ impl Editor {
     }
 
     fn workspace(&self, theme: Palette, cx: &Context<Self>) -> impl IntoElement {
-        let (w, h) = self.document.size_mm();
+        // Keep the paper origin still under the pointer until the drag finishes.
+        let (w, h) = self
+            .drag
+            .as_ref()
+            .map_or(&self.document, |drag| &drag.before)
+            .size_mm();
         let scale = self.scale();
         let mut viewport = div().id("canvas-scroll").overflow_scroll();
         viewport.style().allow_concurrent_scroll = Some(true);
@@ -574,7 +610,13 @@ impl Editor {
                             .on_scroll(cx.listener(Self::scroll_canvas))
                             .justify_center()
                             .items_center()
-                            .child(self.canvas(theme, cx)),
+                            .child(
+                                div()
+                                    .w(px(w * scale))
+                                    .h(px(h * scale))
+                                    .flex_shrink_0()
+                                    .child(self.canvas(theme, cx)),
+                            ),
                     ),
             )
             .children(self.issues.first().map(|issue| {
@@ -597,6 +639,7 @@ impl Editor {
         let (width, height) = (width_mm * scale, height_mm * scale);
         let paper_bounds = Rc::new(std::cell::Cell::new(None::<Bounds<Pixels>>));
         let drop_bounds = paper_bounds.clone();
+        let selection_bounds = paper_bounds.clone();
         let mut paper = div()
             .relative()
             .w(px(width))
@@ -648,60 +691,51 @@ impl Editor {
             };
             paper = paper.child(guide_line(at * scale, vertical, 0x157585c0));
         }
-        for object in self.document.objects.iter().filter(|o| !o.hidden) {
-            let id = object.id;
-            let selected = Some(id) == self.selected;
-            let bounds = object.bounds;
-            let hit = outline(bounds, scale)
-                .border_color(if selected {
-                    rgb(ACCENT).into()
-                } else {
-                    rgba(0)
-                })
-                .cursor(if object.locked {
-                    CursorStyle::Arrow
-                } else {
-                    CursorStyle::OpenHand
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |e, event, w, cx| e.start_drag(id, false, event, w, cx)),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |e, event: &MouseDownEvent, w, cx| {
+        let hover_bounds = selection_bounds.clone();
+        paper = paper
+            .when(self.viewport.over_movable_object, |p| {
+                p.cursor(CursorStyle::OpenHand)
+            })
+            .on_mouse_move(cx.listener(move |editor, event: &MouseMoveEvent, _, cx| {
+                let Some(bounds) = hover_bounds.get() else {
+                    return;
+                };
+                let movable = editor
+                    .paper_object(event.position - bounds.origin)
+                    .is_some_and(|o| !o.locked);
+                if editor.viewport.over_movable_object != movable {
+                    editor.viewport.over_movable_object = movable;
+                    cx.notify();
+                }
+            }));
+        for button in [MouseButton::Left, MouseButton::Right] {
+            let bounds = selection_bounds.clone();
+            paper = paper.on_mouse_down(
+                button,
+                cx.listener(move |editor, event: &MouseDownEvent, window, cx| {
+                    let Some(bounds) = bounds.get() else { return };
+                    let Some(object) = editor.paper_object(event.position - bounds.origin) else {
+                        return;
+                    };
+                    let id = object.id;
+                    if button == MouseButton::Left {
+                        editor.start_drag(
+                            DragTarget::Object {
+                                id,
+                                mode: DragMode::Move,
+                            },
+                            event,
+                            window,
+                            cx,
+                        );
+                    } else {
                         cx.stop_propagation();
-                        e.show_menu(Menu::Object(id), event.position, w, cx);
-                    }),
-                );
-            paper = paper.child(hit);
-        }
-        if let Some(object) = self.selected_object().filter(|o| !o.hidden && !o.locked) {
-            let id = object.id;
-            paper = paper.child(
-                div()
-                    .absolute()
-                    .left(px((object.bounds.right() * scale - 12.).max(0.)))
-                    .top(px((object.bounds.bottom() * scale - 12.).max(0.)))
-                    .size(px(18.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor(CursorStyle::ResizeUpLeftDownRight)
-                    .child(
-                        div()
-                            .size(px(8.))
-                            .border_1()
-                            .border_color(rgb(0xffffff))
-                            .bg(rgb(ACCENT)),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |e, event, w, cx| e.start_drag(id, true, event, w, cx)),
-                    ),
+                        editor.show_menu(Menu::Object(id), event.position, window, cx);
+                    }
+                }),
             );
         }
-        div()
+        let mut sheet = div()
             .relative()
             .w(px(width))
             .h(px(height))
@@ -730,7 +764,168 @@ impl Editor {
                             }
                         },
                     )),
+            );
+        let landscape = self.document.orientation == Orientation::Landscape;
+        let grip = div()
+            .id("label-length")
+            .aria_label("Etikettenlänge ändern")
+            .absolute()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when_else(
+                landscape,
+                |g| {
+                    g.left(px(width - 3.))
+                        .top_0()
+                        .h_full()
+                        .w(px(20.))
+                        .cursor(CursorStyle::ResizeLeftRight)
+                },
+                |g| {
+                    g.top(px(height - 3.))
+                        .left_0()
+                        .w_full()
+                        .h(px(20.))
+                        .cursor(CursorStyle::ResizeUpDown)
+                },
             )
+            .child(div().rounded_full().bg(rgb(theme.accent_text)).when_else(
+                landscape,
+                |g| g.w(px(4.)).h(px(height.min(32.))),
+                |g| g.h(px(4.)).w(px(width.min(32.))),
+            ))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|e, event, w, cx| {
+                    e.start_drag(DragTarget::Length, event, w, cx);
+                }),
+            );
+        sheet = sheet.child(with_tooltip(
+            grip,
+            "Ziehen, um die Etikettenlänge einzustellen".into(),
+            theme,
+        ));
+        let Some(object) = self.selected_object().filter(|o| !o.hidden) else {
+            return sheet;
+        };
+        let id = object.id;
+        let transform = object.transform();
+        let to_pixels = |(x, y)| point(px(x * scale), px(y * scale));
+        let corners = transform.corners(object.bounds).map(to_pixels);
+        let center = to_pixels(object.bounds.center());
+        let top = (corners[0] + corners[1]) * 0.5;
+        let (dx, dy) = transform.vector(0., -23.);
+        let knob = top + point(px(dx), px(dy));
+        let locked = object.locked;
+        sheet = sheet.child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, (), window, _| {
+                    let mut path = PathBuilder::stroke(px(1.));
+                    path.move_to(bounds.origin + corners[0]);
+                    for corner in &corners[1..] {
+                        path.line_to(bounds.origin + *corner);
+                    }
+                    path.close();
+                    if !locked {
+                        path.move_to(bounds.origin + top);
+                        path.line_to(bounds.origin + knob);
+                    }
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, rgb(ACCENT));
+                    }
+                },
+            )
+            .absolute()
+            .inset_0(),
+        );
+        if locked {
+            return sheet;
+        }
+        let handle = |p: Point<Pixels>| {
+            div()
+                .absolute()
+                .left(p.x - px(9.))
+                .top(p.y - px(9.))
+                .size(px(18.))
+                .flex()
+                .items_center()
+                .justify_center()
+        };
+        let resize_cursor = if (corners[2].x > center.x) == (corners[2].y > center.y) {
+            CursorStyle::ResizeUpLeftDownRight
+        } else {
+            CursorStyle::ResizeUpRightDownLeft
+        };
+        sheet
+            .child(
+                handle(corners[2])
+                    .cursor(resize_cursor)
+                    .child(
+                        div()
+                            .size(px(8.))
+                            .border_1()
+                            .border_color(rgb(0xffffff))
+                            .bg(rgb(ACCENT)),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |e, event, w, cx| {
+                            e.start_drag(
+                                DragTarget::Object {
+                                    id,
+                                    mode: DragMode::Resize,
+                                },
+                                event,
+                                w,
+                                cx,
+                            )
+                        }),
+                    ),
+            )
+            .child(with_tooltip(
+                handle(knob)
+                    .id("object-rotation")
+                    .cursor(CursorStyle::Crosshair)
+                    .aria_label("Element drehen")
+                    .child(
+                        div()
+                            .size(px(12.))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(rgb(ACCENT))
+                            .bg(rgb(0xffffff)),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |e, event, w, cx| {
+                            if let Some(bounds) = selection_bounds.get() {
+                                let center = bounds.origin + center;
+                                e.start_drag(
+                                    DragTarget::Object {
+                                        id,
+                                        mode: DragMode::Rotate { center },
+                                    },
+                                    event,
+                                    w,
+                                    cx,
+                                );
+                            }
+                        }),
+                    ),
+                "Drehen · Umschalt für 15°-Schritte".into(),
+                theme,
+            ))
+    }
+
+    fn paper_object(&self, local: Point<Pixels>) -> Option<&Object> {
+        let scale = self.scale();
+        self.document.object_at(
+            f32::from(local.x) / scale,
+            f32::from(local.y) / scale,
+            1.5 / scale,
+        )
     }
 }
 
@@ -870,7 +1065,7 @@ impl Editor {
                 .px_2()
                 .border_l_2()
                 .border_color(if selected {
-                    rgb(theme.accent_text).into()
+                    rgb(theme.accent_text)
                 } else {
                     rgba(0)
                 })
@@ -890,6 +1085,11 @@ impl Editor {
                     ),
                     None => "Zum Umsortieren ziehen. Rechtsklick öffnet Objektaktionen.".into(),
                 })
+                .child(Icon::for_content(&object.content).view(if selected {
+                    theme.accent_text
+                } else {
+                    theme.mute
+                }))
                 .child(div().min_w_0().flex_1().truncate().child(name))
                 .children(object.hidden.then(|| Icon::Hidden.view(theme.mute)))
                 .children(object.locked.then(|| Icon::Lock.view(theme.mute)))
@@ -1281,8 +1481,9 @@ impl Editor {
                 show_fonts,
                 ..
             } => {
+                let (dimensions, content_fields) = form.fields.split_at(geometry_fields(content));
                 let geometry = row().children(
-                    form.fields[..4]
+                    dimensions
                         .iter()
                         .map(|(name, widget)| field(name, widget).flex_1().min_w_0()),
                 );
@@ -1293,8 +1494,7 @@ impl Editor {
                     ..
                 } = content
                 {
-                    let [(_, text), (font_label, font), (size_label, size)] = &form.fields[4..]
-                    else {
+                    let [(_, text), (font_label, font), (size_label, size)] = content_fields else {
                         unreachable!("Textobjekte haben Text, Schriftfamilie und Schriftgröße");
                     };
                     result = result.child(text.clone()).child(
@@ -1425,13 +1625,16 @@ impl Editor {
                     }
                 } else {
                     result = result.children(
-                        form.fields[4..]
+                        content_fields
                             .iter()
                             .map(|(name, widget)| field(name, widget)),
                     );
                 }
-                if let Content::Shape { filled, shape, .. } = content
-                    && *shape != Shape::Line
+                if let Content::Shape {
+                    filled,
+                    shape: Shape::Ellipse,
+                    ..
+                } = content
                 {
                     result = result.child(action(
                         if *filled {
@@ -1950,6 +2153,9 @@ impl Editor {
         } else {
             match key {
                 "delete" => self.delete(window, cx),
+                "r" if !mods.alt && !mods.platform => {
+                    self.rotate_selected(if mods.shift { -90. } else { 90. }, window, cx)
+                }
                 "enter" if self.focus.is_focused(window) => self.object_form(window, cx),
                 "escape" => self.selected = None,
                 "left" | "right" | "up" | "down" => {

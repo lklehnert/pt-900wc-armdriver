@@ -13,8 +13,8 @@ use std::{
 use anyhow::{Context as _, Result, ensure};
 use bandwerk::{
     document::{
-        Alignment, Content, Document, Guide, Object, Orientation, Rect, Shape, Symbol, Tape,
-        Template,
+        Alignment, Content, Document, Guide, MAX_LENGTH, MAX_POINTS, MIN_LENGTH, MIN_POINTS,
+        Object, Orientation, Rect, Rotation, Shape, Symbol, Tape, Template, TextLayout,
     },
     network::{self, Command, Event, FoundPrinter, JobTicket},
     protocol::{Cut, RasterPage, Status},
@@ -28,14 +28,17 @@ use tokio::sync::mpsc;
 use viewport::{CANVAS_PADDING, CanvasViewport, ZOOM_STEP};
 
 pub fn run() -> Result<()> {
-    let platform = gpui_platform_windows::WindowsPlatform::new(false)?;
+    #[cfg(windows)]
+    let platform = Rc::new(gpui_platform_windows::WindowsPlatform::new(false)?);
+    #[cfg(target_os = "linux")]
+    let platform = gpui_platform_linux::current_platform(false);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
     let (commands, events) = network::worker(&runtime);
     let initial_path = std::env::args_os().nth(1).map(PathBuf::from);
-    Application::with_platform(Rc::new(platform)).run(move |cx| {
+    Application::with_platform(platform).run(move |cx| {
         input::bind(cx);
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
         let opening = cx.open_window(
@@ -75,7 +78,7 @@ pub fn run() -> Result<()> {
                 });
             }
             Err(error) => {
-                let _ = cx.update(|cx| {
+                cx.update(|cx| {
                     show_startup_error(&error.to_string());
                     cx.quit();
                 });
@@ -92,6 +95,12 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn show_startup_error(message: &str) {
+    eprintln!("Bandwerk konnte kein Fenster öffnen. {message}");
+}
+
+#[cfg(windows)]
 fn show_startup_error(message: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
     let message = format!("Fenster konnte nicht geöffnet werden.\n\n{message}\0")
@@ -141,6 +150,14 @@ struct Form {
     fields: Vec<(&'static str, Entity<TextInput>)>,
 }
 
+fn geometry_fields(content: &Content) -> usize {
+    if matches!(content, Content::Text { .. }) {
+        3
+    } else {
+        5
+    }
+}
+
 enum FormKind {
     Document {
         tape: Tape,
@@ -160,12 +177,23 @@ enum FormKind {
     Guides,
 }
 
+#[derive(Clone, Copy)]
+enum DragMode {
+    Move,
+    Resize,
+    Rotate { center: Point<Pixels> },
+}
+
+#[derive(Clone, Copy)]
+enum DragTarget {
+    Length,
+    Object { id: u64, mode: DragMode },
+}
+
 struct Drag {
     before: Document,
-    object: u64,
+    target: DragTarget,
     origin: Point<Pixels>,
-    start: Rect,
-    resize: bool,
     inspect_on_release: bool,
     moved: bool,
     updated_at: Instant,
@@ -173,6 +201,74 @@ struct Drag {
 
 fn passed_drag_threshold(delta: Point<Pixels>) -> bool {
     delta.x.abs().max(delta.y.abs()) >= px(4.)
+}
+
+fn dragged_angle(start: f32, from: Point<Pixels>, to: Point<Pixels>, snap: bool) -> f32 {
+    let angle = |p: Point<Pixels>| f32::from(p.y).atan2(f32::from(p.x)).to_degrees();
+    let step = if snap { 15. } else { 0.1 };
+    let degrees = start + angle(to) - angle(from);
+    ((degrees / step).round() * step).rem_euclid(360.)
+}
+
+fn resized_bounds(start: Rect, rotation: Rotation, w: f32, h: f32) -> Rect {
+    // Keep the opposite corner fixed in label coordinates.
+    let (dx, dy) = ((w - start.w) / 2., (h - start.h) / 2.);
+    let (mx, my) = rotation.vector(dx, dy);
+    Rect {
+        x: start.x + (mx - dx),
+        y: start.y + (my - dy),
+        w,
+        h,
+    }
+}
+
+fn resize_object(
+    start: &Object,
+    object: &mut Object,
+    dx: f32,
+    dy: f32,
+    rasterizer: &mut Rasterizer,
+) -> Result<()> {
+    let b = start.bounds;
+    let rotation = start.transform();
+    let (dw, dh) = rotation.inverse().vector(dx, dy);
+    let (w, h) = if let Content::Text { points, .. } = start.content {
+        // Project the pointer movement onto the original diagonal. Changing
+        // the font size keeps the glyphs proportional even after rotation.
+        let factor = 1. + (dw * b.w + dh * b.h) / (b.w * b.w + b.h * b.h);
+        let size = ((points * factor * 10.).round() / 10.).clamp(MIN_POINTS, MAX_POINTS);
+        let mut content = start.content.clone();
+        if let Content::Text { points, layout, .. } = &mut content {
+            *points = size;
+            if *layout == TextLayout::Frame {
+                *layout = TextLayout::Natural;
+            }
+        }
+        let size = rasterizer.text_size(&content)?;
+        object.content = content;
+        size
+    } else {
+        ((b.w + dw).clamp(0.3, 1000.), (b.h + dh).clamp(0.3, 1000.))
+    };
+    object.bounds = resized_bounds(b, rotation, w, h);
+    Ok(())
+}
+
+fn dragged_length(document: &Document, dx: f32, dy: f32, snap: bool) -> f32 {
+    let length = document.length()
+        + match document.orientation {
+            Orientation::Landscape => dx,
+            Orientation::Portrait => dy,
+        };
+    let step = if snap { 1. } else { 0.1 };
+    // Round up to a valid step and leave at least 0.3 mm of printable area.
+    let min = ((2. * document.margin_along + 0.3) / step).ceil() * step;
+    let min = if min - 2. * document.margin_along < 0.3 {
+        min + step
+    } else {
+        min
+    };
+    ((length / step).round() * step).clamp(MIN_LENGTH.max(min), MAX_LENGTH)
 }
 
 struct Job {
@@ -392,11 +488,18 @@ impl Editor {
 
     fn set_document(
         &mut self,
-        document: Document,
+        mut document: Document,
         path: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut fitted = document.clone();
+        for object in &mut fitted.objects {
+            self.rasterizer.fit_legacy_text(object);
+        }
+        if fitted.validate().is_ok() {
+            document = fitted;
+        }
         self.document = document.clone();
         self.saved = document;
         self.follow_tape = false;
@@ -463,23 +566,37 @@ impl Editor {
 
     fn insert_at(
         &mut self,
-        content: Content,
+        mut content: Content,
         position: Option<Point<f32>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let rect = self.document.printable();
-        let (w, h): (f32, f32) = match &content {
+        let (w, h): (f32, f32) = match &mut content {
             Content::Qr(_) => (15., 15.),
             Content::Symbol(_) => (8., 8.),
-            Content::Barcode(_) | Content::Text { .. } => (32., 7.),
+            Content::Barcode(_) => (32., 7.),
+            Content::Text { layout, .. } => {
+                *layout = TextLayout::Natural;
+                match self.rasterizer.text_size(&content) {
+                    Ok(size) => size,
+                    Err(error) => {
+                        self.report_error(error);
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
             Content::Shape {
                 shape: Shape::Line, ..
             } => (20., 2.),
             _ => (16., 9.),
         };
-        let w = w.min(rect.w);
-        let h = h.min(rect.h);
+        let (w, h) = if matches!(content, Content::Text { .. }) {
+            (w, h)
+        } else {
+            (w.min(rect.w), h.min(rect.h))
+        };
         let center = position.unwrap_or_else(|| point(rect.x + rect.w / 2., rect.y + rect.h / 2.));
         let bounds = Rect {
             x: (center.x - w / 2.).clamp(rect.x, (rect.right() - w).max(rect.x)),
@@ -504,6 +621,20 @@ impl Editor {
             let _ = self.edit(window, cx, |doc| doc.objects.retain(|o| o.id != id));
             self.selected = None;
             cx.notify();
+        }
+    }
+
+    fn rotate_selected(&mut self, degrees: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.selected else { return };
+        if self.drag.is_some() {
+            return;
+        }
+        if let Err(error) = self.edit(window, cx, |doc| {
+            if let Some(object) = doc.objects.iter_mut().find(|o| o.id == id && !o.locked) {
+                object.rotation = (object.rotation + degrees).rem_euclid(360.);
+            }
+        }) {
+            self.report_error(error);
         }
     }
 
@@ -548,11 +679,12 @@ impl Editor {
             };
             let _ = self.edit(window, cx, |doc| {
                 if let Some(o) = doc.objects.iter_mut().find(|object| object.id == id) {
+                    let visible = o.rotated_bounds();
                     if let Some(alignment) = horizontal {
-                        o.bounds.x = position(alignment, area.x, area.w, o.bounds.w);
+                        o.bounds.x += position(alignment, area.x, area.w, visible.w) - visible.x;
                     }
                     if let Some(alignment) = vertical {
-                        o.bounds.y = position(alignment, area.y, area.h, o.bounds.h);
+                        o.bounds.y += position(alignment, area.y, area.h, visible.h) - visible.y;
                     }
                 }
             });
@@ -565,27 +697,35 @@ impl Editor {
 
     fn start_drag(
         &mut self,
-        id: u64,
-        resize: bool,
+        target: DragTarget,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         cx.stop_propagation();
         window.focus(&self.focus, cx);
-        self.selected = Some(id);
-        if let Some(object) = self.selected_object().filter(|o| !o.locked) {
-            self.drag = Some(Drag {
-                before: self.document.clone(),
-                object: id,
-                origin: event.position,
-                start: object.bounds,
-                resize,
-                inspect_on_release: event.click_count == 2 && !resize,
-                moved: false,
-                updated_at: Instant::now(),
-            });
+        if let DragTarget::Object { id, .. } = target {
+            self.selected = Some(id);
+            if self.selected_object().is_none_or(|o| o.locked) {
+                cx.notify();
+                return;
+            }
         }
+        self.drag = Some(Drag {
+            before: self.document.clone(),
+            target,
+            origin: event.position,
+            inspect_on_release: event.click_count == 2
+                && matches!(
+                    target,
+                    DragTarget::Object {
+                        mode: DragMode::Move,
+                        ..
+                    }
+                ),
+            moved: false,
+            updated_at: Instant::now(),
+        });
         cx.notify();
     }
 
@@ -601,7 +741,14 @@ impl Editor {
             return;
         };
         let delta = event.position - drag.origin;
-        if !drag.moved && !passed_drag_threshold(delta) {
+        let passed = match drag.target {
+            DragTarget::Length => match drag.before.orientation {
+                Orientation::Landscape => delta.x.abs() >= px(4.),
+                Orientation::Portrait => delta.y.abs() >= px(4.),
+            },
+            DragTarget::Object { .. } => passed_drag_threshold(delta),
+        };
+        if !drag.moved && !passed {
             return;
         }
         drag.moved = true;
@@ -623,35 +770,64 @@ impl Editor {
                 .filter(|v| (v - value).abs() <= 0.65)
                 .unwrap_or_else(|| value.round())
         };
-        let bounds = if drag.resize {
-            Rect {
-                w: (adjust(drag.start.right() + dx, true) - drag.start.x).clamp(0.3, 1000.),
-                h: (adjust(drag.start.bottom() + dy, false) - drag.start.y).clamp(0.3, 1000.),
-                ..drag.start
+        match drag.target {
+            DragTarget::Length => {
+                let length = dragged_length(&drag.before, dx, dy, snap);
+                if self.document.manual_length == Some(length) {
+                    return;
+                }
+                self.document.manual_length = Some(length);
             }
+            DragTarget::Object { id, mode } => {
+                let Some(start) = drag.before.objects.iter().find(|o| o.id == id) else {
+                    return;
+                };
+                let Some(object) = self.document.objects.iter_mut().find(|o| o.id == id) else {
+                    return;
+                };
+                match mode {
+                    DragMode::Rotate { center } => {
+                        object.rotation = dragged_angle(
+                            start.rotation,
+                            drag.origin - center,
+                            event.position - center,
+                            event.modifiers.shift,
+                        );
+                    }
+                    DragMode::Resize => {
+                        let (x, y) = start
+                            .transform()
+                            .point(start.bounds.right(), start.bounds.bottom());
+                        let (dx, dy) = if matches!(start.content, Content::Text { .. }) {
+                            (dx, dy)
+                        } else {
+                            (adjust(x + dx, true) - x, adjust(y + dy, false) - y)
+                        };
+                        if let Err(error) =
+                            resize_object(start, object, dx, dy, &mut self.rasterizer)
+                        {
+                            self.report_error(error);
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    DragMode::Move => {
+                        let visible = start.rotated_bounds();
+                        object.bounds.x = start.bounds.x
+                            + (adjust(visible.x + dx, true).clamp(0., (size.0 - 0.3).max(0.))
+                                - visible.x);
+                        object.bounds.y = start.bounds.y
+                            + (adjust(visible.y + dy, false).clamp(0., (size.1 - 0.3).max(0.))
+                                - visible.y);
+                    }
+                }
+            }
+        }
+        if drag.updated_at.elapsed() >= Duration::from_millis(28) {
+            drag.updated_at = Instant::now();
+            self.refresh(window, cx);
         } else {
-            Rect {
-                x: adjust(drag.start.x + dx, true).clamp(0., (size.0 - 0.3).max(0.)),
-                y: adjust(drag.start.y + dy, false).clamp(0., (size.1 - 0.3).max(0.)),
-                ..drag.start
-            }
-        };
-        if let Some(object) = self
-            .document
-            .objects
-            .iter_mut()
-            .find(|o| o.id == drag.object)
-        {
-            if object.bounds == bounds {
-                return;
-            }
-            object.bounds = bounds;
-            if drag.updated_at.elapsed() >= Duration::from_millis(28) {
-                drag.updated_at = Instant::now();
-                self.refresh(window, cx);
-            } else {
-                cx.notify();
-            }
+            cx.notify();
         }
     }
 
@@ -666,7 +842,8 @@ impl Editor {
         };
         if !drag.moved {
             if drag.inspect_on_release
-                && self.selected == Some(drag.object)
+                && let DragTarget::Object { id, .. } = drag.target
+                && self.selected == Some(id)
                 && release.is_some_and(|position| !passed_drag_threshold(position - drag.origin))
             {
                 self.object_form(window, cx);
@@ -747,6 +924,7 @@ impl Editor {
     fn adopt_tape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.follow_tape
             && self.path.is_none()
+            && self.drag.is_none()
             && self.modal.is_none()
             && let Some(tape) = self.detected_tape()
             && tape != self.document.tape
@@ -1070,12 +1248,13 @@ impl Editor {
                 .path
                 .as_ref()
                 .and_then(|path| path.parent())
-                .map(std::path::Path::to_path_buf)
-                .or_else(|| {
-                    std::env::var_os("USERPROFILE")
-                        .map(|home| PathBuf::from(home).join("Documents"))
-                })
+                .and_then(|path| std::path::absolute(path).ok())
                 .filter(|path| path.is_dir())
+                .or_else(|| {
+                    let home = std::env::home_dir()?;
+                    let documents = home.join("Documents");
+                    Some(if documents.is_dir() { documents } else { home })
+                })
                 .unwrap_or_default();
             let suggested = format!("{}.{extension}", self.title());
             let path = cx.prompt_for_new_path(&directory, Some(&suggested));
@@ -1181,18 +1360,20 @@ impl Editor {
                 ..
             }
         );
-        let focus_index = if matches!(&kind, FormKind::Object { .. }) && fields.len() > 4 {
-            4
-        } else {
-            0
+        let focus_index = match &kind {
+            FormKind::Object { content, .. } if fields.len() > geometry_fields(content) => {
+                geometry_fields(content)
+            }
+            _ => 0,
         };
         let fields = fields
             .into_iter()
             .enumerate()
             .map(|(index, (name, value))| {
                 let dark = self.settings.dark;
-                let entity =
-                    cx.new(|cx| TextInput::new(cx, name, value, dark, text_object && index == 4));
+                let entity = cx.new(|cx| {
+                    TextInput::new(cx, name, value, dark, text_object && index == focus_index)
+                });
                 (name, entity)
             })
             .collect::<Vec<_>>();
@@ -1245,12 +1426,14 @@ impl Editor {
             return;
         };
         let b = object.bounds;
-        let mut fields = vec![
-            ("X (mm)", format_mm(b.x)),
-            ("Y (mm)", format_mm(b.y)),
-            ("Breite (mm)", format_mm(b.w)),
-            ("Höhe (mm)", format_mm(b.h)),
-        ];
+        let mut fields = vec![("X (mm)", format_mm(b.x)), ("Y (mm)", format_mm(b.y))];
+        if !matches!(object.content, Content::Text { .. }) {
+            fields.extend([
+                ("Breite (mm)", format_mm(b.w)),
+                ("Höhe (mm)", format_mm(b.h)),
+            ]);
+        }
+        fields.push(("Winkel (°)", format_mm(object.rotation)));
         match &object.content {
             Content::Text {
                 value,
@@ -1353,35 +1536,57 @@ impl Editor {
                     self.follow_tape = false;
                 }
                 FormKind::Object { id, content, .. } => {
-                    let bounds = Rect {
-                        x: number(&values[0])?,
-                        y: number(&values[1])?,
-                        w: number(&values[2])?,
-                        h: number(&values[3])?,
-                    };
+                    let original = self
+                        .document
+                        .objects
+                        .iter()
+                        .find(|o| o.id == *id && !o.locked)
+                        .context("Das Objekt kann nicht bearbeitet werden.")?;
+                    let geometry = geometry_fields(content);
+                    let rotation =
+                        field_number(&values[geometry - 1], original.rotation)?.rem_euclid(360.);
+                    let fields = &values[geometry..];
+                    let mut bounds = original.bounds;
+                    if !matches!(content, Content::Text { .. }) {
+                        bounds.w = field_number(&values[2], bounds.w)?;
+                        bounds.h = field_number(&values[3], bounds.h)?;
+                    }
                     let mut content = content.clone();
                     match &mut content {
                         Content::Text {
                             value,
                             family,
                             points,
+                            layout,
                             ..
                         } => {
-                            value.clone_from(&values[4]);
-                            *family = self.families.iter().find(|f| f.eq_ignore_ascii_case(values[5].trim()))
+                            if *value != fields[0] || *layout == TextLayout::Frame {
+                                *layout = TextLayout::Natural;
+                            }
+                            value.clone_from(&fields[0]);
+                            *family = self.families.iter().find(|f| f.eq_ignore_ascii_case(fields[1].trim()))
                                 .cloned().context("Diese Schriftfamilie ist nicht installiert. Wählen Sie eine lokale Schrift oder Noto Sans.")?;
-                            *points = number(&values[6])?;
+                            *points = field_number(&fields[2], *points)?;
+                            let (w, h) = self.rasterizer.text_size(&content)?;
+                            bounds = resized_bounds(bounds, original.transform(), w, h);
                         }
                         Content::Barcode(value) | Content::Qr(value) => {
-                            value.clone_from(&values[4])
+                            value.clone_from(&fields[0])
                         }
-                        Content::Shape { stroke_mm, .. } => *stroke_mm = number(&values[4])?,
+                        Content::Shape { stroke_mm, .. } => *stroke_mm = number(&fields[0])?,
                         _ => {}
+                    }
+                    if values[0] != format_mm(original.bounds.x) {
+                        bounds.x = number(&values[0])?;
+                    }
+                    if values[1] != format_mm(original.bounds.y) {
+                        bounds.y = number(&values[1])?;
                     }
                     let id = *id;
                     self.edit(window, cx, |doc| {
                         if let Some(object) = doc.objects.iter_mut().find(|o| o.id == id) {
                             object.bounds = bounds;
+                            object.rotation = rotation;
                             object.content = content;
                         }
                     })?;
@@ -1470,10 +1675,106 @@ fn number(value: &str) -> Result<f32> {
     Ok(v)
 }
 
+// Keep sub-pixel geometry when a field was only rounded for display.
+fn field_number(value: &str, original: f32) -> Result<f32> {
+    if value == format_mm(original) {
+        Ok(original)
+    } else {
+        number(value)
+    }
+}
+
 fn optional_number(value: &str) -> Result<Option<f32>> {
     if value.trim().is_empty() {
         Ok(None)
     } else {
         number(value).map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Content, Document, MAX_LENGTH, MAX_POINTS, MIN_LENGTH, MIN_POINTS, Orientation, Rasterizer,
+        Template, TextLayout, dragged_angle, dragged_length, resize_object,
+    };
+    use gpui::{point, px};
+
+    fn close(a: f32, b: f32) {
+        assert!((a - b).abs() < 0.001, "{a} != {b}");
+    }
+
+    #[test]
+    fn dragging_the_rotation_grip_is_relative_and_shift_snaps_to_absolute_angles() {
+        let above = point(px(0.), px(-20.));
+        let right = point(px(20.), px(0.));
+        close(dragged_angle(285., above, right, false), 15.);
+        close(dragged_angle(0., right, above, false), 270.);
+        close(dragged_angle(12., above, right, true), 105.);
+        close(dragged_angle(12., above, right, false), 102.);
+    }
+
+    #[test]
+    fn length_drag_follows_the_feed_axis_and_respects_limits_and_margins() {
+        let mut doc = Document::default();
+        close(dragged_length(&doc, 10.2, -15., false), 74.2);
+        close(dragged_length(&doc, 10.2, -15., true), 74.);
+        doc.orientation = Orientation::Portrait;
+        close(dragged_length(&doc, 10., -15., false), 49.);
+        close(dragged_length(&doc, 0., 2000., false), MAX_LENGTH);
+        close(dragged_length(&doc, 0., -2000., false), MIN_LENGTH);
+        doc.margin_along = 28.;
+        doc.manual_length = Some(dragged_length(&doc, 0., -2000., false));
+        doc.validate().unwrap();
+        doc.margin_along = 2.;
+        doc.manual_length = None;
+        close(dragged_length(&doc, 1., 15., true), doc.length() + 15.);
+    }
+
+    #[test]
+    fn resizing_rotated_text_changes_points_and_preserves_the_opposite_corner() {
+        let mut renderer = Rasterizer::default();
+        let mut start = Template::Ordner.document().objects.remove(0);
+        start.content = Content::text("Hallo\nTyp", 12.);
+        if let Content::Text { layout, .. } = &mut start.content {
+            *layout = TextLayout::Natural;
+        }
+        (start.bounds.w, start.bounds.h) = renderer.text_size(&start.content).unwrap();
+        start.rotation = 37.5;
+        let fixed = start.transform().corners(start.bounds)[0];
+        let mut object = start.clone();
+        for (factor, expected) in [(2., 24.), (0.5, 6.), (0., MIN_POINTS), (18., MAX_POINTS)] {
+            let (dx, dy) = start.transform().vector(
+                start.bounds.w * (factor - 1.),
+                start.bounds.h * (factor - 1.),
+            );
+            resize_object(&start, &mut object, dx, dy, &mut renderer).unwrap();
+            let Content::Text { points, .. } = object.content else {
+                unreachable!()
+            };
+            close(points, expected);
+            assert_eq!(
+                renderer.text_size(&object.content).unwrap(),
+                (object.bounds.w, object.bounds.h)
+            );
+            let corner = object.transform().corners(object.bounds)[0];
+            close(corner.0, fixed.0);
+            close(corner.1, fixed.1);
+        }
+    }
+
+    #[test]
+    fn other_rotated_elements_still_resize_freely_in_local_coordinates() {
+        let mut renderer = Rasterizer::default();
+        let mut start = Template::Inventar.document().objects.remove(1);
+        start.rotation = 90.;
+        let mut object = start.clone();
+        resize_object(&start, &mut object, -3., 7., &mut renderer).unwrap();
+        close(object.bounds.w, start.bounds.w + 7.);
+        close(object.bounds.h, start.bounds.h + 3.);
+        assert_eq!(
+            object.transform().corners(object.bounds)[0],
+            start.transform().corners(start.bounds)[0]
+        );
     }
 }

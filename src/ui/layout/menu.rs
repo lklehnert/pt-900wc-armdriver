@@ -206,6 +206,16 @@ impl Editor {
         stack()
             .when(!object.locked, |menu| {
                 menu.child(item("Eigenschaften", "Enter", theme, cx, Self::object_form))
+                    .child(item("90° nach rechts", "R", theme, cx, |e, w, cx| {
+                        e.rotate_selected(90., w, cx)
+                    }))
+                    .child(item(
+                        "90° nach links",
+                        "Umschalt+R",
+                        theme,
+                        cx,
+                        |e, w, cx| e.rotate_selected(-90., w, cx),
+                    ))
                     .child(item("Löschen", "Entf", theme, cx, Self::delete))
                     .child(rule(theme))
             })

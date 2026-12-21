@@ -10,7 +10,8 @@ use cosmic_text::{
 use image::{DynamicImage, GrayImage, ImageFormat, ImageReader, Luma, RgbaImage};
 
 use crate::document::{
-    Alignment, Content, DOTS_PER_MM, Document, MAX_IMAGE_BYTES, Orientation, Rect, Shape, Symbol,
+    Alignment, Content, DOTS_PER_MM, Document, MAX_IMAGE_BYTES, MAX_POINTS, MIN_POINTS, Object,
+    Orientation, Rect, Rotation, Shape, Symbol, TextLayout,
 };
 
 const FONTS: [&[u8]; 4] = [
@@ -100,6 +101,151 @@ impl Rasterizer {
         }
     }
 
+    fn text_buffer(&mut self, content: &Content, frame: Option<PixelRect>) -> Result<Buffer> {
+        let Content::Text {
+            value,
+            family,
+            points,
+            bold,
+            italic,
+            align,
+            layout,
+        } = content
+        else {
+            anyhow::bail!("Kein Textobjekt.");
+        };
+        ensure!(
+            value.len() <= 8192 && (MIN_POINTS..=MAX_POINTS).contains(points),
+            "Text zu lang oder Schriftgröße außerhalb von {MIN_POINTS} bis {MAX_POINTS} pt."
+        );
+        let font_px = *points * crate::document::DPI / 72.;
+        let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(font_px, font_px * 1.18));
+        let (width, height) = match layout {
+            TextLayout::Frame if let Some(frame) = frame => {
+                (Some(frame.width() as f32), Some(frame.height() as f32))
+            }
+            TextLayout::Wrapped { width_em } => (Some((width_em * font_px).round().max(1.)), None),
+            _ => (None, None),
+        };
+        buffer.set_wrap(
+            &mut self.fonts,
+            if width.is_some() {
+                Wrap::WordOrGlyph
+            } else {
+                Wrap::None
+            },
+        );
+        buffer.set_size(&mut self.fonts, width, height);
+        let attrs = self.text_attrs(family, *bold, *italic);
+        buffer.set_text(&mut self.fonts, value, &attrs, Shaping::Advanced);
+        if width.is_none() {
+            // Align shorter lines to the longest explicit line, never to a user-sized box.
+            let longest = buffer
+                .layout_runs()
+                .map(|run| run.line_w)
+                .fold(1., f32::max);
+            buffer.set_size(&mut self.fonts, Some(longest.ceil()), None);
+        }
+        let align = match align {
+            Alignment::Left => Align::Left,
+            Alignment::Center => Align::Center,
+            Alignment::Right => Align::Right,
+        };
+        for line in &mut buffer.lines {
+            line.set_align(Some(align));
+        }
+        buffer.shape_until_scroll(&mut self.fonts, false);
+        Ok(buffer)
+    }
+
+    // Use the same physical glyphs and baselines as Buffer::draw, including
+    // bearings, descenders, fallback fonts and italic overhangs.
+    fn text_ink(&mut self, buffer: &Buffer) -> Result<PixelRect> {
+        let mut ink: Option<PixelRect> = None;
+        let limit = (1000. * DOTS_PER_MM) as i32;
+        for run in buffer.layout_runs() {
+            for glyph in run.glyphs {
+                let glyph = glyph.physical((0., 0.), 1.);
+                let Some(image) = self.glyphs.get_image(&mut self.fonts, glyph.cache_key) else {
+                    continue;
+                };
+                let p = image.placement;
+                if p.width == 0 || p.height == 0 {
+                    continue;
+                }
+                let x = glyph.x + p.left;
+                let y = run.line_y as i32 + glyph.y - p.top;
+                let b = ink.get_or_insert(PixelRect {
+                    x0: x,
+                    y0: y,
+                    x1: x,
+                    y1: y,
+                });
+                b.x0 = b.x0.min(x);
+                b.y0 = b.y0.min(y);
+                b.x1 = b.x1.max(x + p.width as i32);
+                b.y1 = b.y1.max(y + p.height as i32);
+                ensure!(
+                    b.width() <= limit && b.height() <= limit,
+                    "Text zu groß. Verkleinern Sie die Schrift oder fügen Sie einen Zeilenumbruch ein."
+                );
+            }
+        }
+        // Keep whitespace-only text selectable.
+        let size = buffer.metrics().font_size.ceil() as i32;
+        Ok(ink.unwrap_or(PixelRect {
+            x0: 0,
+            y0: 0,
+            x1: size,
+            y1: size,
+        }))
+    }
+
+    pub fn text_size(&mut self, content: &Content) -> Result<(f32, f32)> {
+        let buffer = self.text_buffer(content, None)?;
+        let ink = self.text_ink(&buffer)?;
+        Ok(ink.size_mm())
+    }
+
+    /// Tighten a legacy frame without moving the ink or losing its soft line breaks.
+    /// Preserve deliberately cropped legacy objects until the user edits them.
+    pub fn fit_legacy_text(&mut self, object: &mut Object) {
+        let Content::Text {
+            layout: TextLayout::Frame,
+            points,
+            ..
+        } = object.content
+        else {
+            return;
+        };
+        let frame = PixelRect::from(object.bounds);
+        let width_em = frame.width() as f32 / (points * crate::document::DPI / 72.);
+        let mut content = object.content.clone();
+        if let Content::Text { layout, .. } = &mut content {
+            *layout = TextLayout::Wrapped { width_em };
+        }
+        let Ok(buffer) = self.text_buffer(&content, None) else {
+            return;
+        };
+        let Ok(ink) = self.text_ink(&buffer) else {
+            return;
+        };
+        if ink.x0 < 0 || ink.y0 < 0 || ink.x1 > frame.width() || ink.y1 > frame.height() {
+            return;
+        }
+        let (w, h) = ink.size_mm();
+        let cx = (frame.x0 + ink.x0) as f32 / DOTS_PER_MM + w / 2.;
+        let cy = (frame.y0 + ink.y0) as f32 / DOTS_PER_MM + h / 2.;
+        let (cx, cy) = object.transform().point(cx, cy);
+        object.bounds = Rect {
+            x: cx - w / 2.,
+            y: cy - h / 2.,
+            w,
+            h,
+        };
+        object.content = content;
+    }
+
     pub fn render(&mut self, document: &Document) -> Result<RasterLabel> {
         document.validate()?;
         let (length, width) = document.physical_size_dots();
@@ -119,54 +265,40 @@ impl Rasterizer {
             .retain(|id, _| document.objects.iter().any(|o| o.id == *id));
         for object in document.objects.iter().filter(|o| !o.hidden) {
             let frame = PixelRect::from(object.bounds);
-            let clipped = frame.intersect(area);
+            let rotation = (object.rotation != 0.)
+                .then(|| Rotation::new(frame.rect().center(), object.rotation));
+            let footprint = frame.project(rotation);
             let mut surface = Surface {
                 paper: &mut paper,
-                clip: clipped,
+                frame,
+                clip: area,
+                rotation,
             };
             match &object.content {
-                Content::Text {
-                    value,
-                    family,
-                    points,
-                    bold,
-                    italic,
-                    align,
-                } => {
-                    let font_px = *points * crate::document::DPI / 72.;
-                    let mut buffer =
-                        Buffer::new(&mut self.fonts, Metrics::new(font_px, font_px * 1.18));
-                    buffer.set_size(
-                        &mut self.fonts,
-                        Some(frame.width() as f32),
-                        Some(frame.height() as f32),
-                    );
-                    buffer.set_wrap(&mut self.fonts, Wrap::WordOrGlyph);
-                    let attrs = self.text_attrs(family, *bold, *italic);
-                    let align = match align {
-                        Alignment::Left => Align::Left,
-                        Alignment::Center => Align::Center,
-                        Alignment::Right => Align::Right,
+                Content::Text { layout, .. } => {
+                    let buffer = self.text_buffer(&object.content, Some(frame))?;
+                    let (left, top) = if *layout == TextLayout::Frame {
+                        (frame.x0, frame.y0)
+                    } else {
+                        let ink = self.text_ink(&buffer)?;
+                        (frame.x0 - ink.x0, frame.y0 - ink.y0)
                     };
-                    buffer.set_text(&mut self.fonts, value, &attrs, Shaping::Advanced);
-                    for line in &mut buffer.lines {
-                        line.set_align(Some(align));
-                    }
-                    buffer.shape_until_scroll(&mut self.fonts, false);
                     buffer.draw(
                         &mut self.fonts,
                         &mut self.glyphs,
                         Color::rgb(0, 0, 0),
                         |x, y, w, h, c| {
-                            surface.paint(
-                                PixelRect {
-                                    x0: x + frame.x0,
-                                    y0: y + frame.y0,
-                                    x1: x + frame.x0 + w as i32,
-                                    y1: y + frame.y0 + h as i32,
-                                },
-                                |_| c.a(),
-                            );
+                            if c.a() != 0 {
+                                surface.paint(
+                                    PixelRect {
+                                        x0: x + left,
+                                        y0: y + top,
+                                        x1: x + left + w as i32,
+                                        y1: y + top + h as i32,
+                                    },
+                                    |_| c.a(),
+                                );
+                            }
                         },
                     );
                 }
@@ -195,14 +327,14 @@ impl Rasterizer {
                 } => draw_shape(&mut surface, frame, *shape, *stroke_mm, *filled),
                 Content::Symbol(symbol) => draw_symbol(&mut surface, frame, *symbol),
                 Content::Barcode(value) => {
-                    let result = check_code_area(frame, clipped)
+                    let result = check_code_area(footprint, area)
                         .and_then(|()| draw_barcode(&mut surface, frame, value));
                     if let Err(error) = result {
                         code_errors.push(format!("Code 128: {error}"));
                     }
                 }
                 Content::Qr(value) => {
-                    let result = check_code_area(frame, clipped)
+                    let result = check_code_area(footprint, area)
                         .and_then(|()| draw_qr(&mut surface, frame, value));
                     if let Err(error) = result {
                         code_errors.push(format!("QR-Code: {error}"));
@@ -217,9 +349,9 @@ impl Rasterizer {
     }
 }
 
-fn check_code_area(frame: PixelRect, clipped: PixelRect) -> Result<()> {
+fn check_code_area(frame: PixelRect, area: PixelRect) -> Result<()> {
     ensure!(
-        frame == clipped,
+        frame == frame.intersect(area),
         "Der gesamte Code muss innerhalb der Druckfläche liegen."
     );
     Ok(())
@@ -304,6 +436,35 @@ impl From<Rect> for PixelRect {
 }
 
 impl PixelRect {
+    fn size_mm(self) -> (f32, f32) {
+        (
+            (self.width() as f32 / DOTS_PER_MM).max(0.2),
+            (self.height() as f32 / DOTS_PER_MM).max(0.2),
+        )
+    }
+
+    fn rect(self) -> Rect {
+        Rect {
+            x: self.x0 as f32,
+            y: self.y0 as f32,
+            w: self.width() as f32,
+            h: self.height() as f32,
+        }
+    }
+
+    fn project(self, rotation: Option<Rotation>) -> Self {
+        let Some(rotation) = rotation else {
+            return self;
+        };
+        let bounds = rotation.bounds(self.rect());
+        Self {
+            x0: bounds.x.floor() as i32,
+            y0: bounds.y.floor() as i32,
+            x1: bounds.right().ceil() as i32,
+            y1: bounds.bottom().ceil() as i32,
+        }
+    }
+
     fn width(self) -> i32 {
         self.x1 - self.x0
     }
@@ -330,30 +491,46 @@ impl PixelRect {
 
 struct Surface<'a> {
     paper: &'a mut GrayImage,
+    frame: PixelRect,
     clip: PixelRect,
+    rotation: Option<Rotation>,
 }
 
 impl Surface<'_> {
-    fn paint(&mut self, frame: PixelRect, alpha: impl Fn((i32, i32)) -> u8) {
-        let area = frame.intersect(self.clip);
+    fn visit(&mut self, frame: PixelRect, paint: impl Fn(&mut u8, (i32, i32))) {
+        let local = frame.intersect(self.frame);
+        if local.width() <= 0 || local.height() <= 0 {
+            return;
+        }
+        let area = local.project(self.rotation).intersect(self.clip);
+        let inverse = self.rotation.map(Rotation::inverse);
+        // Sample destination pixel centers so diagonal strokes have no forward-mapping holes.
         for y in area.y0..area.y1 {
             for x in area.x0..area.x1 {
-                let v = alpha((x - frame.x0, y - frame.y0));
-                if v > 0 {
-                    let pixel = self.paper.get_pixel_mut(x as u32, y as u32);
-                    pixel.0[0] = (u16::from(pixel.0[0]) * u16::from(255 - v) / 255) as u8;
-                }
+                let (sx, sy) = if let Some(inverse) = inverse {
+                    let (u, v) = inverse.point(x as f32 + 0.5, y as f32 + 0.5);
+                    if !local.rect().contains(u, v) {
+                        continue;
+                    }
+                    (u.floor() as i32, v.floor() as i32)
+                } else {
+                    (x, y)
+                };
+                let pixel = self.paper.get_pixel_mut(x as u32, y as u32);
+                paint(&mut pixel.0[0], (sx - frame.x0, sy - frame.y0));
             }
         }
     }
 
+    fn paint(&mut self, frame: PixelRect, alpha: impl Fn((i32, i32)) -> u8) {
+        self.visit(frame, |pixel, at| {
+            let v = alpha(at);
+            *pixel = (u16::from(*pixel) * u16::from(255 - v) / 255) as u8;
+        });
+    }
+
     fn white(&mut self, frame: PixelRect) {
-        let area = frame.intersect(self.clip);
-        for y in area.y0..area.y1 {
-            for x in area.x0..area.x1 {
-                self.paper.put_pixel(x as u32, y as u32, Luma([255]));
-            }
-        }
+        self.visit(frame, |pixel, _| *pixel = 255);
     }
 }
 
@@ -399,7 +576,7 @@ fn draw_shape(
     surface.paint(frame, |(x, y)| {
         let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
         let marked = match shape {
-            Shape::Rectangle => filled || x.min(w - x).min(y).min(h - y) <= stroke,
+            Shape::Rectangle => x.min(w - x).min(y).min(h - y) <= stroke,
             Shape::Ellipse => {
                 let de =
                     |rw: f32, rh: f32| ((x - w / 2.) / rw).powi(2) + ((y - h / 2.) / rh).powi(2);

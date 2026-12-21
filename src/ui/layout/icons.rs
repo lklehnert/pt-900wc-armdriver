@@ -1,3 +1,4 @@
+use bandwerk::document::{Content, Shape, Symbol};
 use gpui::{IntoElement, PathBuilder, Styled as _, canvas, point, px, rgb};
 
 #[derive(Clone, Copy)]
@@ -31,6 +32,26 @@ pub(super) enum Icon {
 }
 
 impl Icon {
+    pub(super) fn for_content(content: &Content) -> Self {
+        match content {
+            Content::Text { .. } => Self::Text,
+            Content::Image { .. } => Self::Image,
+            Content::Barcode(_) => Self::Barcode,
+            Content::Qr(_) => Self::Qr,
+            Content::Shape { shape, .. } => match shape {
+                Shape::Rectangle => Self::Rectangle,
+                Shape::Ellipse => Self::Ellipse,
+                Shape::Line => Self::Line,
+            },
+            Content::Symbol(symbol) => match symbol {
+                Symbol::Arrow => Self::Arrow,
+                Symbol::Warning => Self::Warning,
+                Symbol::Check => Self::Check,
+                Symbol::Star => Self::Star,
+            },
+        }
+    }
+
     pub(super) fn view(self, color: u32) -> impl IntoElement {
         canvas(
             |_, _, _| {},

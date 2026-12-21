@@ -234,6 +234,274 @@ fn document_symbol() -> bandwerk::document::Symbol {
 }
 
 #[test]
+fn rotation_round_trips_and_defaults_to_zero_for_older_documents() {
+    let mut doc: Document =
+        serde_json::from_str(include_str!("../docs/test-36mm.bandwerk")).unwrap();
+    assert!(doc.objects.iter().all(|o| o.rotation == 0.));
+    doc.objects[0].rotation = 27.5;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("winkel.bandwerk");
+    storage::save_document(&path, &doc).unwrap();
+    assert_eq!(storage::open_document(&path).unwrap(), doc);
+    doc.objects[0].rotation = f32::NAN;
+    assert!(doc.validate().is_err());
+}
+
+#[test]
+fn rotated_extents_drive_hit_testing_clipping_and_auto_length() {
+    let mut doc = Document {
+        tape: Tape::Mm36,
+        manual_length: None,
+        ..Default::default()
+    };
+    doc.insert(
+        Rect {
+            x: 30.,
+            y: 12.,
+            w: 20.,
+            h: 4.,
+        },
+        Content::Symbol(document_symbol()),
+    );
+    assert_eq!(doc.length(), 52.);
+    doc.objects[0].rotation = 90.;
+    let o = &doc.objects[0];
+    assert_eq!(
+        o.rotated_bounds(),
+        Rect {
+            x: 38.,
+            y: 4.,
+            w: 4.,
+            h: 20.
+        }
+    );
+    assert_eq!(doc.length(), 44.);
+    assert!(o.contains(40., 5.));
+    assert!(!o.contains(31., 14.));
+    assert!(doc.clipped().is_empty());
+    doc.objects[0].rotation = 45.;
+    assert!(!doc.objects[0].contains(32., 22.));
+    assert!(doc.objects[0].contains(45., 19.));
+    doc.orientation = Orientation::Portrait;
+    doc.objects[0].bounds.x = 8.;
+    doc.objects[0].bounds.y = 31.;
+    doc.objects[0].rotation = 90.;
+    assert_eq!(doc.length(), 45.);
+    doc.objects[0].bounds.x = -9.;
+    assert_eq!(doc.clipped().len(), 1);
+}
+
+#[test]
+fn quarter_turn_matches_pixel_rotation_for_every_content_type() {
+    use bandwerk::document::{DOTS_PER_MM, Shape};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let mut renderer = Rasterizer::default();
+    let sample = renderer
+        .render(&Template::Test.document())
+        .unwrap()
+        .png()
+        .unwrap();
+    let content = [
+        Content::text("Test", 10.),
+        Content::Image {
+            name: "test.png".into(),
+            png: STANDARD.encode(sample).into(),
+        },
+        Content::Shape {
+            shape: Shape::Line,
+            stroke_mm: 0.4,
+            filled: false,
+        },
+        Content::Symbol(document_symbol()),
+        Content::Barcode("PT900".into()),
+        Content::Qr("TEST".into()),
+    ];
+    for kind in content {
+        let mut doc = Document {
+            tape: Tape::Mm36,
+            ..Default::default()
+        };
+        let mm = |dots: u32| dots as f32 / DOTS_PER_MM;
+        doc.insert(
+            Rect {
+                x: mm(160),
+                y: mm(170),
+                w: mm(320),
+                h: mm(160),
+            },
+            kind,
+        );
+        let original = renderer.render(&doc).unwrap();
+        assert!(original.code_errors.is_empty());
+        let crop = image::imageops::crop_imm(&original.paper, 160, 170, 320, 160).to_image();
+        assert!(crop.pixels().any(|p| p[0] == 0));
+        doc.objects[0].rotation = 90.;
+        let rotated = renderer.render(&doc).unwrap();
+        assert!(rotated.code_errors.is_empty());
+        let mut expected =
+            GrayImage::from_pixel(original.paper.width(), original.paper.height(), Luma([255]));
+        image::imageops::replace(&mut expected, &image::imageops::rotate90(&crop), 240, 90);
+        assert!(
+            rotated.paper == expected,
+            "{}",
+            doc.objects[0].content.title()
+        );
+        let page = RasterPage::from_physical(doc.tape, &rotated.physical(doc.orientation)).unwrap();
+        assert_ne!(
+            page.encode(true, true, Cut::Full, 1),
+            RasterPage::from_physical(doc.tape, &original.paper)
+                .unwrap()
+                .encode(true, true, Cut::Full, 1)
+        );
+    }
+}
+
+#[test]
+fn diagonal_code_preserves_underlying_layers_outside_its_rotated_quiet_zone() {
+    use bandwerk::document::{DOTS_PER_MM, Shape};
+    let mut doc = Document::default();
+    doc.insert(
+        doc.printable(),
+        Content::Shape {
+            shape: Shape::Ellipse,
+            stroke_mm: 0.3,
+            filled: true,
+        },
+    );
+    doc.insert(
+        Rect {
+            x: 12.,
+            y: 6.,
+            w: 12.,
+            h: 12.,
+        },
+        Content::Qr("TEST".into()),
+    );
+    doc.objects[1].rotation = 45.;
+    let mut renderer = Rasterizer::default();
+    let result = renderer.render(&doc).unwrap();
+    let at = |x: f32, y: f32| {
+        result
+            .paper
+            .get_pixel((x * DOTS_PER_MM) as u32, (y * DOTS_PER_MM) as u32)[0]
+    };
+    assert!(result.code_errors.is_empty());
+    assert_eq!(at(12.5, 6.5), 0);
+    assert_eq!(at(18., 4.), 255);
+    doc.objects[1].bounds.y = 2.;
+    assert_eq!(doc.clipped().len(), 1);
+    assert_eq!(renderer.render(&doc).unwrap().code_errors.len(), 1);
+}
+
+#[test]
+fn rectangle_edges_select_the_frame_and_the_middle_selects_underlying_text() {
+    use bandwerk::document::Shape;
+    let mut doc = Document::default();
+    let b = Rect {
+        x: 16.,
+        y: 7.,
+        w: 22.,
+        h: 10.,
+    };
+    let text = doc.insert(b, Content::text("Inhalt", 11.));
+    let border = doc.insert(
+        b,
+        Content::Shape {
+            shape: Shape::Rectangle,
+            stroke_mm: 0.4,
+            filled: true,
+        },
+    );
+    for angle in [0., 41., 90., 180.] {
+        doc.objects[1].rotation = angle;
+        let transform = doc.objects[1].transform();
+        let hit = |x, y| {
+            let (x, y) = transform.point(x, y);
+            doc.object_at(x, y, 0.1).map(|o| o.id)
+        };
+        assert_eq!(hit(27., 12.), Some(text));
+        assert_eq!(hit(16.2, 12.), Some(border));
+        assert_eq!(hit(27., 16.8), Some(border));
+    }
+    doc.objects[0].hidden = true;
+    assert!(doc.object_at(27., 12., 0.1).is_none());
+    let label = Rasterizer::default().render(&doc).unwrap();
+    assert_eq!(label.paper.get_pixel(383, 170)[0], 255);
+    assert!(label.paper.pixels().any(|p| p[0] == 0));
+}
+
+#[test]
+fn fitting_legacy_text_keeps_ink_and_wrapped_lines_in_place() {
+    use bandwerk::document::TextLayout;
+    let mut renderer = Rasterizer::default();
+    let mut wrapped = Document {
+        tape: Tape::Mm36,
+        ..Default::default()
+    };
+    wrapped.insert(
+        Rect {
+            x: 5.,
+            y: 4.,
+            w: 19.,
+            h: 25.,
+        },
+        Content::text("Ein Text mit mehreren Worten", 10.),
+    );
+    for mut doc in [
+        Template::Ordner.document(),
+        serde_json::from_str(include_str!("../docs/test-36mm.bandwerk")).unwrap(),
+        wrapped,
+    ] {
+        let before = renderer.render(&doc).unwrap().paper;
+        for object in &mut doc.objects {
+            renderer.fit_legacy_text(object);
+            if let Content::Text { layout, .. } = object.content {
+                assert_ne!(layout, TextLayout::Frame);
+                assert_eq!(
+                    renderer.text_size(&object.content).unwrap(),
+                    (object.bounds.w, object.bounds.h)
+                );
+                let once = object.clone();
+                renderer.fit_legacy_text(object);
+                assert_eq!(*object, once);
+            }
+        }
+        assert!(renderer.render(&doc).unwrap().paper == before);
+    }
+}
+
+#[test]
+fn natural_text_frame_tracks_italic_ink_and_explicit_newlines() {
+    use bandwerk::document::{DOTS_PER_MM, TextLayout};
+    let mut renderer = Rasterizer::default();
+    let mut content = Content::text("Typ", 16.);
+    if let Content::Text { italic, layout, .. } = &mut content {
+        *italic = true;
+        *layout = TextLayout::Natural;
+    }
+    let (single_w, single_h) = renderer.text_size(&content).unwrap();
+    if let Content::Text { value, .. } = &mut content {
+        value.push_str("\nHallo!");
+    }
+    let (w, h) = renderer.text_size(&content).unwrap();
+    assert!(h > single_h * 1.8 && w > single_w);
+    let mut doc = Document::default();
+    doc.insert(Rect { x: 4., y: 4., w, h }, content);
+    let label = renderer.render(&doc).unwrap();
+    let mut ink = (u32::MAX, u32::MAX, 0, 0);
+    for (x, y, _) in label.paper.enumerate_pixels().filter(|(_, _, p)| p[0] == 0) {
+        ink = (
+            ink.0.min(x),
+            ink.1.min(y),
+            ink.2.max(x + 1),
+            ink.3.max(y + 1),
+        );
+    }
+    assert!(((ink.2 - ink.0) as f32 - w * DOTS_PER_MM).abs() <= 3.);
+    assert!(((ink.3 - ink.1) as f32 - h * DOTS_PER_MM).abs() <= 3.);
+}
+
+#[test]
 fn code_outside_printable_area_reports_error() {
     let mut doc = Document::default();
     doc.insert(

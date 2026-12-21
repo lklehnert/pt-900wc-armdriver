@@ -8,6 +8,7 @@ pub(super) const ZOOM_STEP: f32 = 1.25;
 #[derive(Default)]
 pub(super) struct CanvasViewport {
     pub(super) scroll: ScrollHandle,
+    pub(super) over_movable_object: bool,
     pinch_start: Option<(f32, Point<Pixels>)>,
     save_zoom: Option<Task<()>>,
 }
