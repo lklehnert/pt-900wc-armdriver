@@ -528,6 +528,7 @@ dependencies = [
  "barcoders",
  "base64 0.22.1",
  "cosmic-text 0.14.2",
+ "embed-resource",
  "gpui",
  "gpui_platform_linux",
  "gpui_platform_windows",

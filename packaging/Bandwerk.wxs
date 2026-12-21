@@ -5,6 +5,8 @@
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" />
     <MajorUpgrade DowngradeErrorMessage="Eine neuere Version von Bandwerk ist bereits installiert." />
     <MediaTemplate EmbedCab="yes" />
+    <Icon Id="Bandwerk.exe" SourceFile="$(var.AppIcon)" />
+    <Property Id="ARPPRODUCTICON" Value="Bandwerk.exe" />
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="ProgramFiles64Folder">
         <Directory Id="INSTALLFOLDER" Name="Bandwerk">
@@ -12,7 +14,8 @@
             <File Id="BandwerkExe" Source="$(var.AppExe)" KeyPath="yes" Name="Bandwerk.exe">
               <Shortcut Id="BandwerkShortcut" Directory="ProgramMenuFolder" Name="Bandwerk"
                         Description="Etiketten gestalten und mit dem Brother PT-P900W drucken"
-                        WorkingDirectory="INSTALLFOLDER" Advertise="yes" />
+                        WorkingDirectory="INSTALLFOLDER" Advertise="yes"
+                        Icon="Bandwerk.exe" IconIndex="0" />
             </File>
           </Component>
           <Component Id="Licenses" Guid="15F2EDB1-36D6-48C9-974D-006D93D73069" Win64="yes">

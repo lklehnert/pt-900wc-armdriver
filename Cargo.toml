@@ -24,6 +24,9 @@ mdns-sd = "0.19"
 if-addrs = "0.15"
 unicode-segmentation = "1"
 
+[build-dependencies]
+embed-resource = "3"
+
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 accesskit = "0.24"
 smallvec = "1"

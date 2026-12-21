@@ -177,10 +177,46 @@ enum FormKind {
     Guides,
 }
 
+/// Local corners, in the same order as Rotation::corners.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResizeCorner {
+    TopLeft,
+    TopRight,
+    BottomRight,
+    BottomLeft,
+}
+
+impl ResizeCorner {
+    fn for_content(content: &Content) -> &'static [Self] {
+        match content {
+            Content::Text { .. }
+            | Content::Shape {
+                shape: Shape::Rectangle,
+                ..
+            } => &[
+                Self::TopLeft,
+                Self::TopRight,
+                Self::BottomRight,
+                Self::BottomLeft,
+            ],
+            _ => &[Self::BottomRight],
+        }
+    }
+
+    fn signs(self) -> (f32, f32) {
+        match self {
+            Self::TopLeft => (-1., -1.),
+            Self::TopRight => (1., -1.),
+            Self::BottomRight => (1., 1.),
+            Self::BottomLeft => (-1., 1.),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum DragMode {
     Move,
-    Resize,
+    Resize(ResizeCorner),
     Rotate { center: Point<Pixels> },
 }
 
@@ -210,10 +246,11 @@ fn dragged_angle(start: f32, from: Point<Pixels>, to: Point<Pixels>, snap: bool)
     ((degrees / step).round() * step).rem_euclid(360.)
 }
 
-fn resized_bounds(start: Rect, rotation: Rotation, w: f32, h: f32) -> Rect {
+fn resized_bounds(start: Rect, rotation: Rotation, corner: ResizeCorner, w: f32, h: f32) -> Rect {
     // Keep the opposite corner fixed in label coordinates.
     let (dx, dy) = ((w - start.w) / 2., (h - start.h) / 2.);
-    let (mx, my) = rotation.vector(dx, dy);
+    let (sx, sy) = corner.signs();
+    let (mx, my) = rotation.vector(sx * dx, sy * dy);
     Rect {
         x: start.x + (mx - dx),
         y: start.y + (my - dy),
@@ -225,13 +262,16 @@ fn resized_bounds(start: Rect, rotation: Rotation, w: f32, h: f32) -> Rect {
 fn resize_object(
     start: &Object,
     object: &mut Object,
+    corner: ResizeCorner,
     dx: f32,
     dy: f32,
     rasterizer: &mut Rasterizer,
 ) -> Result<()> {
     let b = start.bounds;
     let rotation = start.transform();
-    let (dw, dh) = rotation.inverse().vector(dx, dy);
+    let (local_x, local_y) = rotation.inverse().vector(dx, dy);
+    let (sx, sy) = corner.signs();
+    let (dw, dh) = (sx * local_x, sy * local_y);
     let (w, h) = if let Content::Text { points, .. } = start.content {
         // Project the pointer movement onto the original diagonal. Changing
         // the font size keeps the glyphs proportional even after rotation.
@@ -250,7 +290,7 @@ fn resize_object(
     } else {
         ((b.w + dw).clamp(0.3, 1000.), (b.h + dh).clamp(0.3, 1000.))
     };
-    object.bounds = resized_bounds(b, rotation, w, h);
+    object.bounds = resized_bounds(b, rotation, corner, w, h);
     Ok(())
 }
 
@@ -290,6 +330,51 @@ enum JobPhase {
     Failed(String),
 }
 
+#[derive(Default)]
+enum PrinterSearch {
+    #[default]
+    Idle,
+    Searching,
+    Complete(Vec<FoundPrinter>),
+    Failed(String),
+}
+
+impl PrinterSearch {
+    fn running(&self) -> bool {
+        matches!(self, Self::Searching)
+    }
+
+    fn found(&self) -> &[FoundPrinter] {
+        match self {
+            Self::Complete(found) => found,
+            _ => &[],
+        }
+    }
+
+    fn start(&mut self, commands: &mpsc::Sender<Command>) {
+        if self.running() {
+            return;
+        }
+        *self = match commands.try_send(Command::Discover) {
+            Ok(()) => Self::Searching,
+            Err(_) => Self::Failed(
+                "Druckersuche konnte nicht gestartet werden. Bitte erneut versuchen.".into(),
+            ),
+        };
+    }
+
+    fn print_target(
+        &mut self,
+        selected: Option<IpAddr>,
+        commands: &mpsc::Sender<Command>,
+    ) -> Option<IpAddr> {
+        if selected.is_none() {
+            self.start(commands);
+        }
+        selected
+    }
+}
+
 struct Editor {
     focus: FocusHandle,
     dialog_focus: FocusHandle,
@@ -315,8 +400,7 @@ struct Editor {
     form_error: Option<String>,
     _runtime: tokio::runtime::Runtime,
     commands: mpsc::Sender<Command>,
-    found: Vec<FoundPrinter>,
-    discovering: bool,
+    search: PrinterSearch,
     statuses: std::collections::BTreeMap<IpAddr, Result<Option<Status>, String>>,
     pending_status: Option<IpAddr>,
     jobs: Vec<Job>,
@@ -343,7 +427,7 @@ impl Editor {
             follow_tape: true,
             path: None,
             selected: None,
-            show_more_tools: false,
+            show_more_tools: true,
             undo: Vec::new(),
             redo: Vec::new(),
             drag: None,
@@ -360,8 +444,7 @@ impl Editor {
             form_error: None,
             _runtime: runtime,
             commands,
-            found: Vec::new(),
-            discovering: false,
+            search: PrinterSearch::default(),
             statuses: Default::default(),
             pending_status: None,
             jobs: Vec::new(),
@@ -794,17 +877,15 @@ impl Editor {
                             event.modifiers.shift,
                         );
                     }
-                    DragMode::Resize => {
-                        let (x, y) = start
-                            .transform()
-                            .point(start.bounds.right(), start.bounds.bottom());
+                    DragMode::Resize(corner) => {
                         let (dx, dy) = if matches!(start.content, Content::Text { .. }) {
                             (dx, dy)
                         } else {
+                            let (x, y) = start.transform().corners(start.bounds)[corner as usize];
                             (adjust(x + dx, true) - x, adjust(y + dy, false) - y)
                         };
                         if let Err(error) =
-                            resize_object(start, object, dx, dy, &mut self.rasterizer)
+                            resize_object(start, object, corner, dx, dy, &mut self.rasterizer)
                         {
                             self.report_error(error);
                             cx.notify();
@@ -880,8 +961,9 @@ impl Editor {
     }
 
     fn discover(&mut self) {
-        if !self.discovering && self.send(Command::Discover) {
-            self.discovering = true;
+        self.search.start(&self.commands);
+        if let PrinterSearch::Failed(error) = &self.search {
+            self.report_error(error.clone());
         }
     }
 
@@ -893,7 +975,7 @@ impl Editor {
     }
 
     fn check_selected(&mut self) {
-        if self.discovering
+        if self.search.running()
             || self.pending_status.is_some()
             || self
                 .jobs
@@ -1014,45 +1096,41 @@ impl Editor {
                 self.statuses
                     .insert(address, result.map_err(|error| error.to_string()));
             }
-            Event::Discovery(result) => {
-                self.discovering = false;
-                match result {
-                    Ok(found) => {
-                        for printer in &found {
-                            if printer.status.is_some()
-                                || !self.statuses.contains_key(&printer.address)
-                            {
-                                self.statuses.insert(printer.address, Ok(printer.status));
-                            }
-                        }
-                        let previous = self.settings.selected;
-                        let changed = self.settings.reconcile_discovery(&found);
-                        if previous.is_some() && self.settings.selected.is_none() {
-                            self.report("Gerät an gespeicherter Adresse hat gewechselt. Wählen Sie den Drucker erneut.");
-                        } else if self.settings.selected.is_none() && found.is_empty() {
-                            self.report("Kein PT-P900W im Netzwerk gefunden.");
-                        }
-                        if changed {
-                            self.save_settings();
-                        }
-                        if let Some(address) = self.settings.selected
-                            && found
-                                .iter()
-                                .find(|printer| printer.address == address)
-                                .is_none_or(|printer| printer.status.is_none())
+            Event::Discovery(result) => match result {
+                Ok(found) => {
+                    for printer in &found {
+                        if printer.status.is_some() || !self.statuses.contains_key(&printer.address)
                         {
-                            self.check(address);
+                            self.statuses.insert(printer.address, Ok(printer.status));
                         }
-                        self.found = found;
                     }
-                    Err(error) => {
-                        self.report_error(format!("Netzwerksuche fehlgeschlagen. {error}"));
-                        if let Some(address) = self.settings.selected {
-                            self.check(address);
-                        }
+                    let previous = self.settings.selected;
+                    let changed = self.settings.reconcile_discovery(&found);
+                    if previous.is_some() && self.settings.selected.is_none() {
+                        self.report("Gerät an gespeicherter Adresse hat gewechselt. Wählen Sie den Drucker erneut.");
+                    }
+                    if changed {
+                        self.save_settings();
+                    }
+                    if let Some(address) = self.settings.selected
+                        && found
+                            .iter()
+                            .find(|printer| printer.address == address)
+                            .is_none_or(|printer| printer.status.is_none())
+                    {
+                        self.check(address);
+                    }
+                    self.search = PrinterSearch::Complete(found);
+                }
+                Err(error) => {
+                    let error = format!("Netzwerksuche fehlgeschlagen. {error}");
+                    self.report_error(&error);
+                    self.search = PrinterSearch::Failed(error);
+                    if let Some(address) = self.settings.selected {
+                        self.check(address);
                     }
                 }
-            }
+            },
             Event::Started(id) => {
                 if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
                     job.phase = JobPhase::Sending;
@@ -1094,15 +1172,11 @@ impl Editor {
         }
     }
 
-    fn enqueue(&mut self, copies: u8, cut: Cut, manual_media: bool) -> Result<()> {
+    fn enqueue(&mut self, address: IpAddr, copies: u8, cut: Cut, manual_media: bool) -> Result<()> {
         ensure!(
             (1..=99).contains(&copies),
             "Bitte 1 bis 99 Kopien eingeben."
         );
-        let address = self
-            .settings
-            .selected
-            .context("Wählen Sie in der Statusleiste einen Drucker aus.")?;
         ensure!(
             self.document.objects.iter().any(|o| !o.hidden),
             "Das Etikett enthält keine sichtbaren Objekte."
@@ -1485,13 +1559,19 @@ impl Editor {
             window,
             cx,
         );
-        if self.found.is_empty() {
+        if self.search.found().is_empty() {
             self.discover();
         }
     }
 
     fn print_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.check_selected();
+        if self
+            .search
+            .print_target(self.settings.selected, &self.commands)
+            .is_some()
+        {
+            self.check_selected();
+        }
         self.form(
             FormKind::Print {
                 cut: self.settings.cut,
@@ -1512,7 +1592,7 @@ impl Editor {
             .iter()
             .map(|(_, f)| f.read(cx).value())
             .collect::<Vec<_>>();
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<bool> {
             match &form.kind {
                 FormKind::Document {
                     tape,
@@ -1568,7 +1648,13 @@ impl Editor {
                                 .cloned().context("Diese Schriftfamilie ist nicht installiert. Wählen Sie eine lokale Schrift oder Noto Sans.")?;
                             *points = field_number(&fields[2], *points)?;
                             let (w, h) = self.rasterizer.text_size(&content)?;
-                            bounds = resized_bounds(bounds, original.transform(), w, h);
+                            bounds = resized_bounds(
+                                bounds,
+                                original.transform(),
+                                ResizeCorner::BottomRight,
+                                w,
+                                h,
+                            );
                         }
                         Content::Barcode(value) | Content::Qr(value) => {
                             value.clone_from(&fields[0])
@@ -1614,14 +1700,25 @@ impl Editor {
                     );
                     self.save_profile(ip, name.into(), community.into());
                 }
-                FormKind::Print { cut, manual_media } => self.enqueue(
-                    values[0]
-                        .trim()
-                        .parse()
-                        .context("Bitte 1 bis 99 Kopien eingeben.")?,
-                    *cut,
-                    *manual_media,
-                )?,
+                FormKind::Print { cut, manual_media } => {
+                    // Enter and the primary button both retry discovery. No print job
+                    // is retained while waiting for the user to confirm the printer.
+                    let Some(address) = self
+                        .search
+                        .print_target(self.settings.selected, &self.commands)
+                    else {
+                        return Ok(false);
+                    };
+                    self.enqueue(
+                        address,
+                        values[0]
+                            .trim()
+                            .parse()
+                            .context("Bitte 1 bis 99 Kopien eingeben.")?,
+                        *cut,
+                        *manual_media,
+                    )?;
+                }
                 FormKind::Guides => {
                     let x = optional_number(&values[0])?;
                     let y = optional_number(&values[1])?;
@@ -1645,13 +1742,13 @@ impl Editor {
                     })?;
                 }
             }
-            Ok(())
+            Ok(true)
         })();
-        if let Err(error) = result {
-            self.form_error = Some(error.to_string());
-            self.modal = Some(Modal::Form(form));
-        } else {
+        if matches!(result, Ok(true)) {
             self.close_modal(window, cx);
+        } else {
+            self.form_error = result.err().map(|error| error.to_string());
+            self.modal = Some(Modal::Form(form));
         }
         cx.notify();
     }
@@ -1694,14 +1791,74 @@ fn optional_number(value: &str) -> Result<Option<f32>> {
 
 #[cfg(test)]
 mod tests {
+    use super::{Command, FoundPrinter, PrinterSearch, Settings};
     use super::{
         Content, Document, MAX_LENGTH, MAX_POINTS, MIN_LENGTH, MIN_POINTS, Orientation, Rasterizer,
-        Template, TextLayout, dragged_angle, dragged_length, resize_object,
+        ResizeCorner, Shape, Template, TextLayout, dragged_angle, dragged_length, resize_object,
     };
     use gpui::{point, px};
 
     fn close(a: f32, b: f32) {
         assert!((a - b).abs() < 0.001, "{a} != {b}");
+    }
+
+    #[test]
+    fn printing_without_a_target_starts_one_fresh_search_and_allows_retry() {
+        let (commands, mut worker) = tokio::sync::mpsc::channel(4);
+        let mut search = PrinterSearch::Complete(Vec::new());
+        for _ in 0..2 {
+            assert_eq!(search.print_target(None, &commands), None);
+            assert!(search.running());
+            assert!(matches!(worker.try_recv(), Ok(Command::Discover)));
+            // Confirming while discovery runs cannot queue another search or a print.
+            assert_eq!(search.print_target(None, &commands), None);
+            assert!(worker.try_recv().is_err());
+            search = PrinterSearch::Failed("offline".into());
+        }
+    }
+
+    #[test]
+    fn discovery_selects_only_a_unique_target_and_never_queues_a_print() {
+        let (commands, mut worker) = tokio::sync::mpsc::channel(4);
+        let mut search = PrinterSearch::default();
+        let mut settings = Settings::default();
+        let printer = |ip: &str| FoundPrinter {
+            address: ip.parse().unwrap(),
+            name: "PT-P900W".into(),
+            identity: None,
+            status: None,
+        };
+        let first = printer("192.0.2.1");
+        let second = printer("192.0.2.2");
+        assert!(search.print_target(settings.selected, &commands).is_none());
+        assert!(matches!(worker.try_recv(), Ok(Command::Discover)));
+        search = PrinterSearch::Complete(vec![first.clone(), second]);
+        settings.reconcile_discovery(search.found());
+        assert!(settings.selected.is_none());
+        assert!(worker.try_recv().is_err());
+        assert!(search.print_target(settings.selected, &commands).is_none());
+        assert!(matches!(worker.try_recv(), Ok(Command::Discover)));
+        assert!(search.found().is_empty());
+        search = PrinterSearch::Complete(vec![first.clone()]);
+        settings.reconcile_discovery(search.found());
+        assert_eq!(
+            search.print_target(settings.selected, &commands),
+            Some(first.address)
+        );
+        assert!(worker.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_full_queue_does_not_leave_the_print_dialog_searching_forever() {
+        let (commands, mut worker) = tokio::sync::mpsc::channel(1);
+        commands.try_send(Command::Discover).unwrap();
+        let mut search = PrinterSearch::default();
+        assert_eq!(search.print_target(None, &commands), None);
+        assert!(matches!(search, PrinterSearch::Failed(_)));
+        worker.try_recv().unwrap();
+        assert_eq!(search.print_target(None, &commands), None);
+        assert!(search.running());
+        assert!(matches!(worker.try_recv(), Ok(Command::Discover)));
     }
 
     #[test]
@@ -1741,25 +1898,67 @@ mod tests {
         }
         (start.bounds.w, start.bounds.h) = renderer.text_size(&start.content).unwrap();
         start.rotation = 37.5;
-        let fixed = start.transform().corners(start.bounds)[0];
+        let before = start.transform().corners(start.bounds);
+        let grips = ResizeCorner::for_content(&start.content);
+        assert_eq!(grips.len(), 4);
         let mut object = start.clone();
-        for (factor, expected) in [(2., 24.), (0.5, 6.), (0., MIN_POINTS), (18., MAX_POINTS)] {
-            let (dx, dy) = start.transform().vector(
-                start.bounds.w * (factor - 1.),
-                start.bounds.h * (factor - 1.),
-            );
-            resize_object(&start, &mut object, dx, dy, &mut renderer).unwrap();
-            let Content::Text { points, .. } = object.content else {
-                unreachable!()
-            };
-            close(points, expected);
-            assert_eq!(
-                renderer.text_size(&object.content).unwrap(),
-                (object.bounds.w, object.bounds.h)
-            );
-            let corner = object.transform().corners(object.bounds)[0];
-            close(corner.0, fixed.0);
-            close(corner.1, fixed.1);
+        for (i, &grip) in grips.iter().enumerate() {
+            let opposite = (i + 2) % 4;
+            let fixed = before[opposite];
+            for (factor, expected) in [(2., 24.), (0.5, 6.), (0., MIN_POINTS), (18., MAX_POINTS)] {
+                let dx = (before[i].0 - fixed.0) * (factor - 1.);
+                let dy = (before[i].1 - fixed.1) * (factor - 1.);
+                resize_object(&start, &mut object, grip, dx, dy, &mut renderer).unwrap();
+                let Content::Text { points, .. } = object.content else {
+                    unreachable!()
+                };
+                close(points, expected);
+                assert_eq!(
+                    renderer.text_size(&object.content).unwrap(),
+                    (object.bounds.w, object.bounds.h)
+                );
+                let corner = object.transform().corners(object.bounds)[opposite];
+                close(corner.0, fixed.0);
+                close(corner.1, fixed.1);
+            }
+        }
+    }
+
+    #[test]
+    fn each_rectangle_corner_tracks_the_pointer_and_fixes_its_opposite() {
+        let mut renderer = Rasterizer::default();
+        let mut start = Template::Ordner.document().objects.remove(0);
+        start.content = Content::Shape {
+            shape: Shape::Rectangle,
+            stroke_mm: 0.3,
+            filled: false,
+        };
+        let grips = ResizeCorner::for_content(&start.content);
+        assert_eq!(grips.len(), 4);
+        for angle in [0., 37.5, 90., 180., 270.] {
+            start.rotation = angle;
+            let before = start.transform().corners(start.bounds);
+            for (i, &corner) in grips.iter().enumerate() {
+                let mut object = start.clone();
+                let opposite = (i + 2) % 4;
+                for (dx, dy) in [(-3., 2.), (4., -1.), (0., 3.), (-2., 0.)] {
+                    resize_object(&start, &mut object, corner, dx, dy, &mut renderer).unwrap();
+                    let after = object.transform().corners(object.bounds);
+                    close(after[i].0, before[i].0 + dx);
+                    close(after[i].1, before[i].1 + dy);
+                    close(after[opposite].0, before[opposite].0);
+                    close(after[opposite].1, before[opposite].1);
+                }
+                // Dragging past the opposite corner must not invert the rectangle.
+                let dx = 2. * (before[opposite].0 - before[i].0);
+                let dy = 2. * (before[opposite].1 - before[i].1);
+                resize_object(&start, &mut object, corner, dx, dy, &mut renderer).unwrap();
+                close(object.bounds.w, 0.3);
+                close(object.bounds.h, 0.3);
+                let after = object.transform().corners(object.bounds);
+                close(after[opposite].0, before[opposite].0);
+                close(after[opposite].1, before[opposite].1);
+            }
         }
     }
 
@@ -1767,9 +1966,21 @@ mod tests {
     fn other_rotated_elements_still_resize_freely_in_local_coordinates() {
         let mut renderer = Rasterizer::default();
         let mut start = Template::Inventar.document().objects.remove(1);
+        assert_eq!(
+            ResizeCorner::for_content(&start.content),
+            &[ResizeCorner::BottomRight]
+        );
         start.rotation = 90.;
         let mut object = start.clone();
-        resize_object(&start, &mut object, -3., 7., &mut renderer).unwrap();
+        resize_object(
+            &start,
+            &mut object,
+            ResizeCorner::BottomRight,
+            -3.,
+            7.,
+            &mut renderer,
+        )
+        .unwrap();
         close(object.bounds.w, start.bounds.w + 7.);
         close(object.bounds.h, start.bounds.h + 3.);
         assert_eq!(

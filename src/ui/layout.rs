@@ -853,14 +853,17 @@ impl Editor {
                 .items_center()
                 .justify_center()
         };
-        let resize_cursor = if (corners[2].x > center.x) == (corners[2].y > center.y) {
-            CursorStyle::ResizeUpLeftDownRight
-        } else {
-            CursorStyle::ResizeUpRightDownLeft
-        };
-        sheet
-            .child(
-                handle(corners[2])
+        let grips = ResizeCorner::for_content(&object.content);
+        for &corner in grips {
+            let position = corners[corner as usize];
+            let resize_cursor = if (position.x > center.x) == (position.y > center.y) {
+                CursorStyle::ResizeUpLeftDownRight
+            } else {
+                CursorStyle::ResizeUpRightDownLeft
+            };
+            let bounds = selection_bounds.clone();
+            sheet = sheet.child(
+                handle(position)
                     .cursor(resize_cursor)
                     .child(
                         div()
@@ -871,11 +874,23 @@ impl Editor {
                     )
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |e, event, w, cx| {
+                        cx.listener(move |e, event: &MouseDownEvent, w, cx| {
+                            // At low zoom the hit areas can overlap. Use the closest visible grip.
+                            let Some(bounds) = bounds.get() else { return };
+                            let pointer = event.position - bounds.origin;
+                            let distance = |c: &ResizeCorner| {
+                                let delta = corners[*c as usize] - pointer;
+                                f32::from(delta.x).hypot(f32::from(delta.y))
+                            };
+                            let corner = grips
+                                .iter()
+                                .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+                                .copied()
+                                .unwrap_or(corner);
                             e.start_drag(
                                 DragTarget::Object {
                                     id,
-                                    mode: DragMode::Resize,
+                                    mode: DragMode::Resize(corner),
                                 },
                                 event,
                                 w,
@@ -883,40 +898,41 @@ impl Editor {
                             )
                         }),
                     ),
-            )
-            .child(with_tooltip(
-                handle(knob)
-                    .id("object-rotation")
-                    .cursor(CursorStyle::Crosshair)
-                    .aria_label("Element drehen")
-                    .child(
-                        div()
-                            .size(px(12.))
-                            .rounded_full()
-                            .border_2()
-                            .border_color(rgb(ACCENT))
-                            .bg(rgb(0xffffff)),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |e, event, w, cx| {
-                            if let Some(bounds) = selection_bounds.get() {
-                                let center = bounds.origin + center;
-                                e.start_drag(
-                                    DragTarget::Object {
-                                        id,
-                                        mode: DragMode::Rotate { center },
-                                    },
-                                    event,
-                                    w,
-                                    cx,
-                                );
-                            }
-                        }),
-                    ),
-                "Drehen · Umschalt für 15°-Schritte".into(),
-                theme,
-            ))
+            );
+        }
+        sheet.child(with_tooltip(
+            handle(knob)
+                .id("object-rotation")
+                .cursor(CursorStyle::Crosshair)
+                .aria_label("Element drehen")
+                .child(
+                    div()
+                        .size(px(12.))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(rgb(ACCENT))
+                        .bg(rgb(0xffffff)),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |e, event, w, cx| {
+                        if let Some(bounds) = selection_bounds.get() {
+                            let center = bounds.origin + center;
+                            e.start_drag(
+                                DragTarget::Object {
+                                    id,
+                                    mode: DragMode::Rotate { center },
+                                },
+                                event,
+                                w,
+                                cx,
+                            );
+                        }
+                    }),
+                ),
+            "Drehen · Umschalt für 15°-Schritte".into(),
+            theme,
+        ))
     }
 
     fn paper_object(&self, local: Point<Pixels>) -> Option<&Object> {
@@ -1240,11 +1256,17 @@ impl Editor {
     }
 
     fn printer_state(&self, theme: Palette) -> (String, u32) {
-        if self.discovering {
+        if self.search.running() {
             return ("Druckersuche läuft …".into(), theme.accent_text);
         }
         let Some(address) = self.settings.selected else {
-            return ("Drucker auswählen".into(), theme.mute);
+            return match &self.search {
+                PrinterSearch::Complete(found) if found.is_empty() => {
+                    ("Kein PT-P900W gefunden".into(), theme.mute)
+                }
+                PrinterSearch::Failed(_) => ("Druckersuche fehlgeschlagen".into(), theme.danger),
+                _ => ("Drucker auswählen".into(), theme.mute),
+            };
         };
         if self.pending_status == Some(address) && self.selected_status().is_none() {
             return ("Druckerstatus wird abgefragt …".into(), theme.accent_text);
@@ -1270,6 +1292,15 @@ impl Editor {
     }
 
     fn modal_view(&self, modal: &Modal, theme: Palette, cx: &Context<Self>) -> impl IntoElement {
+        let printing = matches!(
+            modal,
+            Modal::Form(Form {
+                kind: FormKind::Print { .. },
+                ..
+            })
+        );
+        let waiting_for_printer =
+            printing && self.settings.selected.is_none() && self.search.running();
         let (title, content, submit) = match modal {
             Modal::Form(form) => {
                 let (title, content, submit) = self.form_view(form, theme, cx);
@@ -1370,10 +1401,14 @@ impl Editor {
                                 cx,
                                 Self::close_modal,
                             ))
-                            .child(
-                                action(label, "apply", theme, Primary, cx, Self::apply_form)
-                                    .aria_keyshortcuts("Control+Enter"),
-                            )
+                            // Keep Cancel away from the position of the emerging Print button.
+                            .when(printing, |row| row.child(div().flex_1()))
+                            .when(!waiting_for_printer, |row| {
+                                row.child(
+                                    action(label, "apply", theme, Primary, cx, Self::apply_form)
+                                        .aria_keyshortcuts("Control+Enter"),
+                                )
+                            })
                     })),
             )
     }
@@ -1674,7 +1709,7 @@ impl Editor {
                         .justify_between()
                         .child(theme.caption("Gespeicherte Drucker"))
                         .child(action(
-                            if self.discovering {
+                            if self.search.running() {
                                 "Suche läuft …"
                             } else {
                                 "Im Netzwerk suchen"
@@ -1727,7 +1762,7 @@ impl Editor {
                             ),
                     );
                 }
-                let unsaved = self.found.iter().filter(|printer| {
+                let unsaved = self.search.found().iter().filter(|printer| {
                     !self
                         .settings
                         .profiles
@@ -1808,9 +1843,29 @@ impl Editor {
                 if let Some(profile) = profile {
                     summary = summary.child(theme.caption(profile.name.clone()).truncate());
                 } else {
+                    summary = match &self.search {
+                        PrinterSearch::Searching => summary.child(
+                            theme.caption("PT-P900W wird im Netzwerk gesucht …").text_color(rgb(theme.accent_text))
+                        ),
+                        PrinterSearch::Complete(found) if found.is_empty() => summary.child(
+                            theme.small("Kein PT-P900W gefunden. Prüfen Sie, ob der Drucker eingeschaltet und im selben Netzwerk ist.")
+                        ),
+                        PrinterSearch::Complete(found) => summary
+                            .child(theme.caption("Drucker für diesen Auftrag auswählen"))
+                            .children(found.iter().cloned().map(|printer| {
+                                action(
+                                    format!("{} · {}", printer.name, printer.address),
+                                    format!("print-use:{}", printer.address),
+                                    theme, Flat, cx,
+                                    move |e, _, _| e.select_discovered(&printer),
+                                ).justify_start().truncate()
+                            })),
+                        PrinterSearch::Failed(error) => summary.child(theme.small(error.clone()).text_color(rgb(theme.danger))),
+                        PrinterSearch::Idle => summary,
+                    };
                     summary = summary.child(
                         action(
-                            "Drucker auswählen",
+                            "Drucker verwalten",
                             "print-select-printer",
                             theme,
                             Flat,
@@ -1933,6 +1988,7 @@ impl Editor {
             }
         };
         let label = match &form.kind {
+            FormKind::Print { .. } if self.settings.selected.is_none() => "Erneut suchen",
             FormKind::Print { .. } => "Drucken",
             FormKind::Printer => "Profil speichern",
             FormKind::Guides => "Hinzufügen",

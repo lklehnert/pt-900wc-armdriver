@@ -33,10 +33,22 @@ try {
         [BitConverter]::ToUInt16($Bytes, $PeOffset + 4) -ne 0xaa64) {
         throw 'Die EXE ist kein Windows-ARM64-Programm.'
     }
+
+    # Advertised Windows Installer shortcuts use a separate icon-only PE file.
+    $IconRes = Join-Path $Root 'target/BandwerkIcon.res'
+    $Icon = Join-Path $Root 'target/BandwerkIcon.exe'
+    $Rc = if ($env:GPUI_FXC_PATH) { Join-Path (Split-Path $env:GPUI_FXC_PATH) 'rc.exe' } else { 'rc.exe' }
+    & $Rc /nologo /I assets /fo $IconRes assets/bandwerk.rc
+    if ($LASTEXITCODE -ne 0) { throw 'Das Installer-Symbol konnte nicht kompiliert werden.' }
+    $RustBin = Join-Path (Split-Path (rustc --print target-libdir)) 'bin'
+    $RustLld = Join-Path $RustBin 'rust-lld.exe'
+    & $RustLld -flavor link /dll /noentry /machine:arm64 "/out:$Icon" $IconRes
+    if ($LASTEXITCODE -ne 0) { throw 'Die Symbolressource für das Startmenü konnte nicht erstellt werden.' }
+
     $Candle = if ($WixBin) { Join-Path $WixBin 'candle.exe' } else { 'candle.exe' }
     $Light = if ($WixBin) { Join-Path $WixBin 'light.exe' } else { 'light.exe' }
     $Object = Join-Path $Root 'target/Bandwerk-ARM64.wixobj'
-    & $Candle -nologo -arch arm64 "-dAppVersion=$Version" "-dAppExe=$Exe" "-dAssetDir=$Root/assets" -out $Object packaging/Bandwerk.wxs
+    & $Candle -nologo -arch arm64 "-dAppVersion=$Version" "-dAppExe=$Exe" "-dAppIcon=$Icon" "-dAssetDir=$Root/assets" -out $Object packaging/Bandwerk.wxs
     if ($LASTEXITCODE -ne 0) { throw 'WiX candle konnte die Installerdefinition nicht kompilieren.' }
     & $Light -nologo -out $Msi $Object
     if ($LASTEXITCODE -ne 0) { throw 'WiX light konnte das MSI nicht schreiben.' }
