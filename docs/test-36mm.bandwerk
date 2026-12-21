@@ -1,0 +1,102 @@
+{
+  "version": 1,
+  "tape": "Mm36",
+  "manual_length": 36.0,
+  "orientation": "Landscape",
+  "margin_along": 2.0,
+  "margin_across": 0.0,
+  "objects": [
+    {
+      "id": 1,
+      "bounds": {
+        "x": 2.2,
+        "y": 2.6,
+        "w": 31.6,
+        "h": 5.8
+      },
+      "content": {
+        "Text": {
+          "value": "PT-P900W →",
+          "family": "Noto Sans",
+          "points": 12.0,
+          "bold": true,
+          "italic": false,
+          "align": "Center"
+        }
+      },
+      "hidden": false,
+      "locked": false
+    },
+    {
+      "id": 2,
+      "bounds": {
+        "x": 2.6,
+        "y": 8.6,
+        "w": 15.0,
+        "h": 15.0
+      },
+      "content": {
+        "Qr": "PT-P900W"
+      },
+      "hidden": false,
+      "locked": false
+    },
+    {
+      "id": 3,
+      "bounds": {
+        "x": 18.0,
+        "y": 11.2,
+        "w": 15.0,
+        "h": 5.5
+      },
+      "content": {
+        "Text": {
+          "value": "Test 01",
+          "family": "Noto Sans",
+          "points": 10.0,
+          "bold": true,
+          "italic": false,
+          "align": "Center"
+        }
+      },
+      "hidden": false,
+      "locked": false
+    },
+    {
+      "id": 4,
+      "bounds": {
+        "x": 18.0,
+        "y": 16.5,
+        "w": 15.0,
+        "h": 5.2
+      },
+      "content": {
+        "Text": {
+          "value": "36 mm",
+          "family": "Noto Sans",
+          "points": 10.0,
+          "bold": false,
+          "italic": false,
+          "align": "Center"
+        }
+      },
+      "hidden": false,
+      "locked": false
+    },
+    {
+      "id": 5,
+      "bounds": {
+        "x": 2.2,
+        "y": 25.0,
+        "w": 31.6,
+        "h": 7.8
+      },
+      "content": {
+        "Barcode": "PT900"
+      },
+      "hidden": false,
+      "locked": false
+    }
+  ],
+  "guides": []
+}

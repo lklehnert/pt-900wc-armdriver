@@ -13,7 +13,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::mpsc,
-    time::{Instant, timeout},
+    time::{Instant, timeout, timeout_at},
 };
 
 use crate::protocol::{
@@ -95,7 +95,9 @@ async fn read_status(stream: &mut TcpStream) -> Result<Status, NetworkError> {
 }
 
 async fn request_status(stream: &mut TcpStream, limits: Timeouts) -> Result<Status, NetworkError> {
-    timeout(limits.status, async {
+    let deadline = Instant::now() + limits.status;
+    let mut frame = [0; STATUS_LEN];
+    let mut offset = timeout_at(deadline, async {
         stream
             .write_all(&QUERY)
             .await
@@ -103,17 +105,35 @@ async fn request_status(stream: &mut TcpStream, limits: Timeouts) -> Result<Stat
                 step: "Statusabfrage senden",
                 source,
             })?;
-        loop {
-            let status = read_status(stream).await?;
-            match status.kind {
-                StatusKind::Reply => return Ok(status),
-                StatusKind::Error | StatusKind::PowerOff => status.check_errors()?,
-                _ => {}
-            }
-        }
+        stream
+            .read(&mut frame)
+            .await
+            .map_err(|source| NetworkError::Io {
+                step: "Statusantwort lesen",
+                source,
+            })
     })
     .await
-    .map_err(|_| NetworkError::Timeout("Statusabfrage (RAW-Port 9100)"))?
+    .map_err(|_| NetworkError::Timeout("Statusabfrage (RAW-Port 9100)"))??;
+    if offset == 0 {
+        return Err(NetworkError::StatusUnavailable);
+    }
+
+    // Once the printer has replied, a truncated frame must not enable manual printing.
+    loop {
+        if offset < STATUS_LEN {
+            timeout_at(deadline, stream.read_exact(&mut frame[offset..]))
+                .await
+                .map_err(|_| ProtocolError::InvalidStatus)?
+                .map_err(|_| ProtocolError::InvalidStatus)?;
+        }
+        let status = Status::parse(&frame)?;
+        if status.kind == StatusKind::Reply {
+            return Ok(status);
+        }
+        status.check_errors()?;
+        offset = 0;
+    }
 }
 
 pub async fn status(address: SocketAddr, limits: Timeouts) -> Result<Status, NetworkError> {
@@ -409,9 +429,8 @@ async fn send_snmp_job(
             }
             if let Ok(status) = read_snmp(device, v2, limits).await {
                 status.check_errors()?;
-                if status.phase == 1
-                    || (status.kind == StatusKind::Phase && status.phase_number == 1)
-                {
+                // Brother §4.1.1 (6): 0/1 is feed, 1/20 is cover open during reception.
+                if status.phase == 1 && status.phase_number == 0 {
                     seen_printing = true;
                 }
                 if done && seen_printing && status.ready() {

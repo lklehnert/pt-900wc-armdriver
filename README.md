@@ -60,7 +60,7 @@ Für Tests des plattformunabhängigen Dokument- und Druckkerns genügt `cargo te
 
 ## Abnahmestand
 
-Die mitgelieferte EXE wurde als optimiertes ARM64-Windows-Programm gebaut und das MSI-Paket enthält diese EXE. Die automatisierten Tests prüfen das Druckraster, die Protokollbytes und die Socket-Kommunikation. Die Ausführung auf einem Snapdragon-X-PC, die Installation unter Windows und der physische Testdruck stehen noch aus. Den Ablauf beschreibt der [Gerätetest](docs/geraetetest.md).
+Die mitgelieferte EXE wurde als optimiertes ARM64-Windows-Programm gebaut und das MSI-Paket enthält diese EXE. Die automatisierten Tests prüfen das Druckraster, die Protokollbytes und die Socket-Kommunikation. Bei einem [Gerätetest unter Linux ARM64](docs/geraetetest.md#netzwerktest-unter-linux-arm64) hat Bandwerk einen Druckauftrag auf 36-mm-Band über RAW übertragen und den Druckzyklus per SNMP beobachtet. Die Installation und Ausführung auf einem Snapdragon-X-PC unter Windows sowie die vollständige Geräteabnahme stehen noch aus.
 
 ## Lizenz
 

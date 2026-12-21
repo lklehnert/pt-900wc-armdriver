@@ -19,3 +19,12 @@ Für die Abnahme sind ein Windows-11-PC mit Snapdragon X, der PT‑P900W im selb
 6. Deinstallieren Sie Bandwerk über **Installierte Apps**. Prüfen Sie, dass Programmdateien und Startmenüeintrag entfernt werden. Gespeicherte Dokumente und Benutzerprofile bleiben erhalten.
 
 Die Geräteabnahme ist abgeschlossen, wenn Installation, nativer Start, Maßhaltigkeit, Scanbarkeit, Schnittoptionen und Fehlerverhalten am Gerät protokolliert sind.
+
+## Netzwerktest unter Linux ARM64
+
+Am 21.12.2026 fand der Bandwerk-Druckkern im WLAN mit leeren Einstellungen nach rund drei Sekunden genau einen PT‑P900W mit Modellcode `0x6F`. Bandwerk wählte ihn automatisch aus und übernahm seine MAC-basierte Kennung ins Profil. Der Status meldete laminiertes 36-mm-Band, Schwarz auf Weiß. Die Vorprüfung mit diesem Status wies 24 mm als falsche Breite zurück.
+
+- Bandwerk übertrug [Test 01](test-36mm.bandwerk) mit 36 mm Soll-Länge und Vollschnitt als eine Kopie über TCP 9100. Nach rund 4,7 Sekunden war die per SNMP beobachtete Folge **Bereit → Drucken → Bereit** abgeschlossen. Der Drucker meldete keinen Fehler.
+- SNMP v1 und v2c lieferten Statusrahmen. Die direkte RAW-Abfrage `ESC i S` blieb vor und nach dem Druck jeweils vier Sekunden ohne Antwort. Über LPR auf TCP 515 ließ sich die Warteschlange `BINARY_P1` abfragen. Sie war vor und nach dem Test leer.
+- Das Foto zeigt ein vollständig abgetrenntes Etikett. Anordnung und Pfeilrichtung stimmen mit der Vorschau überein. Aus der PNG-Vorschau und dem Foto des Ausdrucks las der unabhängige Decoder rxing jeweils `PT-P900W` aus dem QR-Code und `PT900` aus dem Code 128.
+- Bei 36 mm Bandbreite ergeben die Proportionen im Foto etwa 36 mm Etikettenlänge und 22 mm separaten [mechanischen Vorlauf](https://support.brother.com/g/b/sp/faqend.aspx?c=ch&faqid=faqp00001472_004&lang=de&prod=p900weuk). Eine genaue Längenmessung sowie die Prüfung mehrerer Kopien und weiterer Schnittoptionen stehen aus.

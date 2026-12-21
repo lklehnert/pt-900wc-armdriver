@@ -397,8 +397,44 @@ async fn missing_status_returns_timeout() {
     peer.abort();
 }
 
+// SNMP status captured with 36 mm laminated tape. Only byte 19 changed during printing.
+const READY_36: [u8; 32] = [
+    0x80, 0x20, 0x42, 0x30, 0x6f, 0x30, 0x04, 0x00, 0x00, 0x00, 0x24, 0x01, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
 #[tokio::test]
 async fn snmp_status_and_raw_print_use_separate_channels() {
+    let status = Status::parse(&READY_36).unwrap();
+    assert_eq!(status.detected_tape(), Some(Tape::Mm36));
+    assert!(matches!(
+        status.preflight(Tape::Mm24, Cut::Full),
+        Err(ProtocolError::WrongWidth { .. })
+    ));
+    let mut printing = READY_36;
+    printing[19] = 1;
+    let (result, confirmed) = print_with_snmp_phase(printing).await;
+    result.unwrap();
+    assert_eq!(confirmed, vec![1]);
+}
+
+#[tokio::test]
+async fn snmp_feed_or_open_cover_does_not_confirm_a_print() {
+    for (phase, number) in [(0, 1), (1, 20)] {
+        let mut frame = READY_36;
+        frame[18] = 6;
+        frame[19] = phase;
+        frame[21] = number;
+        let (result, confirmed) = print_with_snmp_phase(frame).await;
+        assert!(
+            matches!(result, Err(NetworkError::SentUnconfirmed(1))),
+            "{result:?}"
+        );
+        assert!(confirmed.is_empty());
+    }
+}
+
+async fn print_with_snmp_phase(during_job: [u8; 32]) -> (Result<(), NetworkError>, Vec<u8>) {
     use snmp2::{MessageType, Oid, Pdu, Value, Varbinds};
     use std::sync::{
         Arc,
@@ -429,8 +465,7 @@ async fn snmp_status_and_raw_print_use_separate_channels() {
             let busy = state
                 .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok();
-            let mut response = status_frame(24, 0, u8::from(busy));
-            response[4] = b'o';
+            let response = if busy { during_job } else { READY_36 };
             // One BER VarBind for the Brother OID with a 32-byte OCTET STRING value.
             let mut binding = vec![
                 0x30, 50, 0x06, 14, 0x2b, 6, 1, 4, 1, 0x93, 3, 3, 3, 9, 1, 6, 1, 0, 0x04, 32,
@@ -443,7 +478,7 @@ async fn snmp_status_and_raw_print_use_separate_channels() {
                 .unwrap();
         }
     });
-    let page = RasterPage::from_physical(Tape::Mm24, &paper(Tape::Mm24)).unwrap();
+    let page = RasterPage::from_physical(Tape::Mm36, &paper(Tape::Mm36)).unwrap();
     let mut expected = page.encode(true, true, Cut::Full, 1);
     expected[209] &= 0x7f;
     let receiver = tokio::spawn(async move {
@@ -454,14 +489,64 @@ async fn snmp_status_and_raw_print_use_separate_channels() {
         phase.store(1, Ordering::Release);
     });
     let mut confirmed = Vec::new();
-    network::print_device(&device, &page, 1, Cut::Full, false, timeouts(), |n| {
+    let limits = Timeouts {
+        print: Duration::from_millis(650),
+        ..timeouts()
+    };
+    let result = network::print_device(&device, &page, 1, Cut::Full, false, limits, |n| {
         confirmed.push(n)
     })
-    .await
-    .unwrap();
-    assert_eq!(confirmed, vec![1]);
+    .await;
     receiver.await.unwrap();
     snmp.abort();
+    (result, confirmed)
+}
+
+#[tokio::test]
+async fn manual_confirmation_does_not_override_an_incomplete_raw_reply() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let device = network::Device {
+        raw: addr,
+        snmp: addr,
+        community: String::new(),
+    };
+    let page = RasterPage::from_physical(Tape::Mm24, &paper(Tape::Mm24)).unwrap();
+    let limits = Timeouts {
+        status: Duration::from_millis(200),
+        ..timeouts()
+    };
+    for close in [true, false] {
+        let peer = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            read_query(&mut stream).await;
+            stream
+                .write_all(&status_frame(12, 0, 0)[..12])
+                .await
+                .unwrap();
+            if close {
+                stream.shutdown().await.unwrap();
+            }
+            let mut data = Vec::new();
+            stream.read_to_end(&mut data).await.unwrap();
+            assert!(data.is_empty());
+        };
+        let job = network::print_device(&device, &page, 1, Cut::Full, true, limits, |_| panic!());
+        let (result, ()) = tokio::join!(job, peer);
+        assert!(
+            matches!(
+                result,
+                Err(NetworkError::Protocol(ProtocolError::InvalidStatus))
+            ),
+            "{result:?}"
+        );
+    }
+    // A manual fallback would have opened another connection for the print data.
+    let listener = listener.into_std().unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[tokio::test]
