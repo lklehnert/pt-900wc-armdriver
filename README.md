@@ -1,6 +1,6 @@
 # Bandwerk
 
-Bandwerk ist ein deutschsprachiger Etiketteneditor für Windows 11 ARM64 und den Brother PT‑P900W im lokalen Netzwerk. Die Anwendung rendert mit GPUI und Direct3D 11. Druckdaten gehen aus Rust direkt an TCP-Port 9100, unabhängig vom Windows-Drucksystem. Dokumente, Bilder und Einstellungen werden lokal verarbeitet.
+Bandwerk ist ein deutschsprachiger Etiketteneditor für den Brother PT‑P900W im lokalen Netzwerk. Die Anwendung nutzt GPUI mit Direct3D 11 unter Windows 11 ARM64 und mit wgpu unter Linux mit Wayland. Druckdaten gehen aus Rust direkt an TCP-Port 9100. Dokumente, Bilder und Einstellungen werden lokal verarbeitet.
 
 ## Screenshots
 
@@ -17,11 +17,23 @@ Die GPUI-Ansichten wurden unter Linux mit der Inventarvorlage aufgenommen. Der D
 
 </details>
 
-## Installation und erste Schritte
+## Start unter Linux mit Wayland
 
-Der aktuelle Installer steht unter **Assets** des [neuesten GitHub-Releases](https://github.com/lklehnert/pt-900wc-armdriver/releases/latest). Entwicklungsbuilds stehen im jeweiligen [Windows-ARM64-Lauf](https://github.com/lklehnert/pt-900wc-armdriver/actions/workflows/windows-arm64.yml) unter **Artifacts**.
+Laden Sie auf einem Linux-ARM64-Rechner das Paket `Bandwerk-<Version>-Linux-ARM64.tar.gz` aus dem [neuesten GitHub-Release](https://github.com/lklehnert/pt-900wc-armdriver/releases/latest) herunter. Entpacken Sie es und starten Sie im entpackten Ordner `./bandwerk`. Sie benötigen eine Wayland-Sitzung, FreeType, xkbcommon und einen geeigneten Grafiktreiber.
 
-1. Installieren Sie `Bandwerk-<Version>-ARM64.msi` und öffnen Sie **Bandwerk** im Startmenü. Die MSI-Installation gilt für den Rechner. Das Build-Skript erzeugt auch eine portable EXE. Die Dateien sind unsigniert.
+Nach einem eigenen Build starten Sie den Editor im Projektordner mit `./target/release/bandwerk`. Mit einem Dateipfad öffnet sich das Etikett direkt im Editor. Der Druck startet erst über **Drucken**.
+
+```bash
+./target/release/bandwerk docs/test-36mm.bandwerk
+```
+
+Für einen eigenen Build benötigen Sie Rust 1.100 oder neuer, einen C/C++-Compiler, pkg-config und die Entwicklungsdateien für Fontconfig, FreeType, xkbcommon und Wayland. Bauen Sie die Anwendung mit `cargo build --locked --release --bin bandwerk`. Bandwerk speichert Einstellungen unter `$XDG_CONFIG_HOME/bandwerk/settings.json` oder standardmäßig unter `~/.config/bandwerk/settings.json`.
+
+## Installation und erste Schritte unter Windows
+
+Der aktuelle Installer und die portable EXE stehen unter **Assets** des [neuesten GitHub-Releases](https://github.com/lklehnert/pt-900wc-armdriver/releases/latest). Entwicklungsbuilds stehen im jeweiligen [ARM64-Lauf](https://github.com/lklehnert/pt-900wc-armdriver/actions/workflows/windows-arm64.yml) unter **Artifacts**.
+
+1. Installieren Sie `Bandwerk-<Version>-ARM64.msi` und öffnen Sie **Bandwerk** im Startmenü. Die MSI-Installation gilt für den Rechner. Die portable `Bandwerk-<Version>-ARM64.exe` können Sie direkt starten. Beide Dateien sind unsigniert.
 2. Verbinden Sie PC und PT‑P900W mit demselben lokalen Netzwerk. Bandwerk wählt einen einzelnen Fund automatisch aus. Bei mehreren Geräten öffnet ein Klick auf den Druckerstatus unten links die Geräteliste. Dort lässt sich der Status auch gezielt abfragen.
 3. Öffnen Sie **Datei → Vorlagen → Testetikett · 24 mm** und legen Sie ein laminiertes 24-mm-TZe-Band ein. Wählen Sie unter **Drucken** eine Kopie und **Vollschnitt je Kopie**. Die **Warteschlange** zeigt den Status des Auftrags. [Vollständiger Abnahmetest](docs/geraetetest.md)
 
@@ -30,7 +42,10 @@ Bandwerk liest die eingelegte TZe-Bandbreite automatisch aus. Ein neues, noch un
 ## Editor
 
 - Ziehen Sie die Symbole für Text, Code 128 oder QR aus **Einfügen** auf das Etikett. Ein Klick fügt das Objekt mittig ein. Beim Zeigen erscheint der Werkzeugname. Weitere Werkzeuge stehen unter **Formen & Symbole**. Bilddateien lassen sich aus dem Explorer auf die Arbeitsfläche ziehen. PNG, JPEG, BMP und WebP werden eingebettet.
-- Objekte lassen sich ziehen und am Griff der Auswahl skalieren. Doppelklick öffnet Eigenschaften und Maße. Bei Textobjekten öffnet der Pfeil neben der Schriftfamilie die Schriftauswahl. Die Symbole daneben steuern Fettdruck, Kursivschrift und Ausrichtung. **Enter** fügt im Textfeld einen Zeilenumbruch ein. **Strg+Enter** übernimmt die Änderung.
+- Ziehen Sie den **blauen Griff am Etikettenrand**, um die Länge einzustellen. Im Querformat liegt er rechts, im Hochformat unten. Die Bandbreite bleibt gleich. Ziehen stellt auf manuelle Länge um. **Strg+Z** macht den Schritt rückgängig.
+- Ziehen Sie am **runden Griff**, um ein ausgewähltes Objekt um seinen Mittelpunkt zu drehen. Mit **Umschalt** rastet es alle 15° ein. **R** dreht um 90° nach rechts, **Umschalt+R** nach links. Einen genauen Winkel können Sie nach einem Doppelklick in **Winkel (°)** eingeben.
+- Der **quadratische Eckgriff** ändert die Größe. Bei Text skaliert er die Schrift proportional. Der Rahmen folgt dem Inhalt und die Werkzeugleiste zeigt die Schriftgröße in Punkt. Ein Doppelklick öffnet die Eigenschaften. Dort können Sie Schriftfamilie, Größe, Fettdruck, Kursivschrift und Ausrichtung ändern. **Enter** fügt im Textfeld einen Zeilenumbruch ein. **Strg+Enter** übernimmt die Änderung.
+- Klicken Sie auf die Kontur eines Rechtecks, um es zu verschieben. Ein Klick in die freie Mitte wählt das darunterliegende Objekt aus. Rechts in **Ebenen** zeigt das Symbol jeder Zeile den Objekttyp.
 - Ziehen Sie eine Ebene in der Liste auf eine andere Ebene, um ihre Position zu ändern. Ein Rechtsklick, das Tippen mit zwei Fingern bei aktivierter Windows-Einstellung oder **…** öffnet die Objektaktionen. Unter **Ansicht** finden Sie Raster und Hilfslinien. **Fangen** rastet auf Millimeter und nahe Hilfslinien ein. Alt hebt das Einrasten beim Ziehen vorübergehend auf.
 - Über das Reglersymbol neben **Etikett** stellen Sie TZe-Bandbreite, Hoch- oder Querformat, Ränder und manuelle oder automatische Länge ein. Die automatische Länge folgt dem letzten sichtbaren Objekt. Die Vorschau kennzeichnet die Druckfläche und warnt bei abgeschnittenen Objekten. Codes müssen samt Ruhezone innerhalb der Druckfläche liegen.
 - Auf einem Windows-Präzisionstouchpad schwenken Sie die Arbeitsfläche mit zwei Fingern in beide Richtungen. Zusammenziehen oder Spreizen zoomt am Zeiger. Weitere Zoomwege sind **Strg+Scrollen** und das Menü **Ansicht**. Ein Tipp auf die Zoomanzeige stellt 100 % ein.
@@ -54,7 +69,11 @@ Der Windows-Release-Build erzeugt `target/aarch64-pc-windows-msvc/release/bandwe
 .\packaging\build-arm64.ps1
 ```
 
-Ein erfolgreicher CI-Lauf auf `main` veröffentlicht das geprüfte MSI einmal pro Paketversion als GitHub-Release. Für eine neue Veröffentlichung aktualisieren Sie die Paketversion in `Cargo.toml` und `Cargo.lock` vor dem Push.
+## Automatische Releases
+
+Nach einem Push auf `main` baut und testet GitHub Actions Bandwerk unter Windows und Linux auf ARM64. Erst wenn beide Pakete geprüft sind, veröffentlicht die CI ein gemeinsames GitHub-Release mit MSI, portabler EXE und Linux-Archiv. Pull Requests erzeugen nur Build-Artefakte.
+
+Die CI erhöht die letzte Patchversion automatisch, zum Beispiel von `v1.0.1` auf `v1.0.2`. Eine höhere Version in `Cargo.toml` hat Vorrang. Die Versionsnummer wird nur in den Build-Verzeichnissen in `Cargo.toml` und `Cargo.lock` eingesetzt. Der Tag zeigt auf den getesteten Commit. Ein erneuter Lauf für denselben Tag überschreibt keine veröffentlichten Dateien.
 
 Für Tests des plattformunabhängigen Dokument- und Druckkerns genügt `cargo test --locked` unter Linux. [Technische Dokumentation](docs/technik.md) · [Statischer Abgleich mit dem Brother-Treiber](docs/brother-treiberanalyse.md)
 
